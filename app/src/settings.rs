@@ -34,6 +34,8 @@ pub struct Settings {
     pub easy_read: bool,
     /// Every key read from the file, so unknown ones survive a save.
     other: BTreeMap<String, String>,
+    /// The file exists but could not be read: never overwrite it.
+    read_only: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             recent: Vec::new(),
             easy_read: false,
             other: BTreeMap::new(),
+            read_only: false,
         }
     }
 }
@@ -61,11 +64,19 @@ pub fn path() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| Self::parse(&s)).unwrap_or_default()
+        let Some(p) = path() else { return Settings::default() };
+        match std::fs::read(&p) {
+            // Lossy: a file another tool saved in a legacy code page still loads, and its
+            // other keys still survive.
+            Ok(bytes) => Self::parse(&String::from_utf8_lossy(&bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(_) => Settings { read_only: true, ..Settings::default() },
+        }
     }
 
     pub fn parse(text: &str) -> Self {
         let mut s = Settings::default();
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for line in text.lines() {
             let line = line.trim_end_matches('\r');
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -116,6 +127,9 @@ impl Settings {
 
     /// Best effort: a settings file that cannot be written is not worth an error box.
     pub fn save(&self) {
+        if self.read_only {
+            return;
+        }
         let Some(p) = path() else { return };
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -159,6 +173,14 @@ mod tests {
         let again = Settings::parse(&text);
         assert_eq!(again.recent, s.recent);
         assert_eq!(again.slicer, s.slicer);
+    }
+
+    #[test]
+    fn byte_order_mark_is_ignored() {
+        let s = Settings::parse("\u{feff}folder=C:\\prints\r\nsub=1\r\n");
+        assert_eq!(s.folder, Some(PathBuf::from("C:\\prints")));
+        assert!(s.subfolders);
+        assert!(!s.to_text().contains('\u{feff}'));
     }
 
     #[test]
