@@ -29,6 +29,7 @@ This file is the single source of truth for where P'lisp Model Previews is going
 | 2026-12-02 | Previews are drawn on the **GPU** (`pp-gpu`, wgpu), so the spin preview is fast. The CPU renderer stays as the test reference and the fallback. |
 | 2026-12-02 | The grid **sizes itself** like playplisp.com's apps list (YouTube-style rich grid: min 250 px, max 3 columns). The **size slider is removed**, and so are Ctrl/Cmd+plus and minus. |
 | 2026-12-02 | Max 3 columns was too few on an ultrawide screen: the grid now goes up to **6 columns**, and the grid and toolbar are **capped at 2560 px and centred**. |
+| 2026-12-02 | The grid has a **visible scrollbar** on the right (click the track to jump, drag the thumb), and a **↑ Top button** appears at the top of the grid once it is scrolled down. GPUI 0.2 draws no scrollbar, so the app draws its own from the `ScrollHandle`. |
 | 2026-12-02 | v0.2 **shares** v0.1's `settings.txt` (same path, same keys, both ways) instead of migrating it once, so both versions can run side by side. Keys one version does not know are kept on save. `PP_SETTINGS` points test runs at another file. |
 | 2026-12-02 | Folder operations are ported to GPUI (section 5). A missing folder in the address bar shows a message in the status bar instead of v0.1's beep. |
 | 2026-12-02 | **Send to printer** covers OctoPrint and Mainsail (Moonraker): headless slice with the installed slicer, upload, and an optional start that always asks "Is the bed clear?" (6.9). |

@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     actions, anchored, deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, size, App,
     Application, Bounds, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    Hsla, KeyBinding, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage,
-    ScrollHandle, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels,
+    Point, RenderImage, ScrollHandle, ScrollWheelEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use input::{InputEvent, TextInput};
 use scan::Key;
@@ -145,6 +145,10 @@ struct Previews {
     spin_seq: u64,
     /// `PP_SHOT=spin`: turn the first tile once its still preview is ready.
     spin_when_ready: bool,
+    /// While the scrollbar thumb is dragged: (mouse y, scroll position) when the drag began.
+    scroll_drag: Option<(Pixels, Pixels)>,
+    /// `PP_SHOT=scrolled`: scroll part way down once the grid has laid out.
+    scroll_when_ready: bool,
 }
 
 struct SpinState {
@@ -241,6 +245,8 @@ impl Previews {
             spin: None,
             spin_seq: 0,
             spin_when_ready: false,
+            scroll_drag: None,
+            scroll_when_ready: false,
         };
         // Trim once at start, so many short sessions cannot grow the cache past its cap.
         cx.background_executor()
@@ -260,7 +266,7 @@ impl Previews {
     }
 
     /// `PP_SHOT` puts the window in a known state for docs screenshots and manual checks:
-    /// `places`, `slicer`, `settings`, `tile`, `sub`, `newest`, `filter=<text>` or
+    /// `places`, `slicer`, `settings`, `tile`, `sub`, `newest`, `spin`, `scrolled`, `filter=<text>` or
     /// `wizard=<page 1-4>`, comma-separated.
     fn screenshot_setup(&mut self, cx: &mut Context<Self>) {
         let Ok(spec) = std::env::var("PP_SHOT") else {
@@ -289,6 +295,7 @@ impl Previews {
                 }
                 // The first tile turns as if hovered, once its still preview is ready.
                 "spin" => self.spin_when_ready = true,
+                "scrolled" => self.scroll_when_ready = true,
                 p if p.starts_with("wizard=") => {
                     let page = p["wizard=".len()..].parse::<usize>().unwrap_or(1).max(1);
                     self.open_wizard(page - 1, cx);
@@ -493,6 +500,28 @@ impl Previews {
         }
         let query = self.filter.read(cx).text();
         self.tiles.iter().any(|t| t.key == s.key && scan::matches(&t.title, query))
+    }
+
+    // ---- the grid's scrollbar
+
+    fn drag_scroll(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((start_y, start_off)) = self.scroll_drag else { return };
+        if e.pressed_button != Some(MouseButton::Left) {
+            // The button came up outside the window.
+            self.end_scroll_drag(cx);
+            return;
+        }
+        if let Some(bar) = scrollbar(&self.scroll) {
+            let off = f32::from(start_off) + f32::from(e.position.y - start_y) / bar.travel() * bar.max;
+            self.scroll.set_offset(point(px(0.), px(-off.clamp(0.0, bar.max))));
+            cx.notify();
+        }
+    }
+
+    fn end_scroll_drag(&mut self, cx: &mut Context<Self>) {
+        if self.scroll_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn stop_spin(&mut self, cx: &mut Context<Self>) {
@@ -941,6 +970,40 @@ fn to_gpui(p: pp_cache::Preview) -> Result<(Arc<RenderImage>, String), String> {
 }
 
 /// A toolbar button.
+/// Where the grid's scrollbar thumb sits, in px. GPUI 0.2 draws no scrollbar of its own.
+#[derive(Clone, Copy)]
+struct Bar {
+    /// Window y of the top of the track.
+    top: f32,
+    /// How far the grid can scroll, and how far it has.
+    max: f32,
+    off: f32,
+    height: f32,
+    thumb_h: f32,
+    thumb_top: f32,
+}
+
+impl Bar {
+    /// How far the thumb can move.
+    fn travel(&self) -> f32 {
+        (self.height - self.thumb_h).max(1.0)
+    }
+}
+
+/// The scrollbar for a scroll area, or None when everything fits.
+fn scrollbar(scroll: &ScrollHandle) -> Option<Bar> {
+    let bounds = scroll.bounds();
+    let height = f32::from(bounds.size.height);
+    let max = f32::from(scroll.max_offset().height);
+    if max < 1.0 || height < 1.0 {
+        return None;
+    }
+    let off = (-f32::from(scroll.offset().y)).clamp(0.0, max);
+    let thumb_h = (height * height / (height + max)).clamp(32.0_f32.min(height), height);
+    let thumb_top = (height - thumb_h) * off / max;
+    Some(Bar { top: f32::from(bounds.origin.y), max, off, height, thumb_h, thumb_top })
+}
+
 fn button(id: &'static str, label: impl Into<SharedString>, on: bool, t: &Theme) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -1235,15 +1298,76 @@ impl Render for Previews {
             content = content.child(div().p_4().text_color(t.text_muted).child(msg));
         }
 
-        let grid = div()
+        let scroller = div()
             .id("grid")
-            .flex_1()
+            .absolute()
+            .inset_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .p_4()
             .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, window, _| window.focus(&v.focus)))
+            // The scrollbar and the Top button read the scroll position, so redraw on every scroll.
+            .on_scroll_wheel(cx.listener(|_, _: &ScrollWheelEvent, _, cx| cx.notify()))
             // Centred horizontally only: a column flex here would clip the top of a tall grid.
             .child(div().flex().flex_row().justify_center().child(content));
+
+        let mut grid = div().flex_1().min_h_0().relative().child(scroller);
+        if let Some(bar) = scrollbar(&self.scroll).filter(|_| self.scroll_when_ready) {
+            self.scroll_when_ready = false;
+            self.scroll.set_offset(point(px(0.), px(-(bar.max / 2.0))));
+            cx.notify();
+        }
+        if let Some(bar) = scrollbar(&self.scroll) {
+            let dragging = self.scroll_drag.is_some();
+            let thumb = div()
+                .absolute()
+                .top(px(bar.thumb_top))
+                .right(px(2.))
+                .w(px(8.))
+                .h(px(bar.thumb_h))
+                .rounded(px(4.))
+                .bg(if dragging { t.accent } else { t.line_strong });
+            grid = grid.child(
+                div()
+                    .id("scrollbar")
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(12.))
+                    .bg(t.line.opacity(0.35))
+                    .occlude()
+                    // The track occludes the root, so it forwards drag moves itself.
+                    .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| v.drag_scroll(e, cx)))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.end_scroll_drag(cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                            let y = f32::from(e.position.y) - bar.top;
+                            if y < bar.thumb_top || y > bar.thumb_top + bar.thumb_h {
+                                // A click on the track jumps so the thumb centres on the pointer.
+                                let off = (y - bar.thumb_h / 2.0) / bar.travel() * bar.max;
+                                v.scroll.set_offset(point(px(0.), px(-off.clamp(0.0, bar.max))));
+                            }
+                            v.scroll_drag = Some((e.position.y, -v.scroll.offset().y));
+                            cx.notify();
+                        }),
+                    )
+                    .child(thumb),
+            );
+            if bar.off > 0.0 {
+                grid = grid.child(
+                    div().absolute().top_3().left_0().right_0().flex().justify_center().child(
+                        button("to-top", "↑ Top", false, &t).occlude().shadow_md().on_click(cx.listener(
+                            |v, _: &ClickEvent, _, cx| {
+                                v.scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            },
+                        )),
+                    ),
+                );
+            }
+        }
 
         let status = if self.status.is_empty() {
             let engine = match GPU.get() {
@@ -1270,6 +1394,8 @@ impl Render for Previews {
         let mut root = div()
             .key_context("Previews")
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| v.drag_scroll(e, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.end_scroll_drag(cx)))
             .on_action(cx.listener(|v, _: &GoUp, _, cx| {
                 if v.wizard.is_none() {
                     v.go_up(cx)
@@ -1461,6 +1587,7 @@ fn main() {
                 let (w, h) = s.split_once('x')?;
                 Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
             })
+            .filter(|&(w, h)| w.is_finite() && h.is_finite() && w >= 200. && h >= 200.)
             .unwrap_or((1320., 880.));
         let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
         let window = cx
