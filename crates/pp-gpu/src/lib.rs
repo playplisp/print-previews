@@ -10,6 +10,8 @@ use pp_render::{Preview, View, OUT_SIZE};
 use wgpu::util::DeviceExt;
 
 const SS: u32 = 2;
+/// Above this the CPU renders instead: GPU upload needs about 3× the mesh in memory.
+pub const MAX_GPU_TRIANGLES: usize = 4_000_000;
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -124,7 +126,7 @@ impl GpuRenderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -182,13 +184,18 @@ impl GpuRenderer {
     /// Render like `pp_render::render`. None when the mesh is too big for one GPU buffer
     /// or the GPU fails; the caller then uses the CPU renderer.
     pub fn render(&self, m: &Mesh, view: View, palette: &[[u8; 3]]) -> Option<Preview> {
+        // wgpu reports out-of-memory, device loss and validation errors by panicking.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_inner(m, view, palette))).ok().flatten()
+    }
+
+    fn render_inner(&self, m: &Mesh, view: View, palette: &[[u8; 3]]) -> Option<Preview> {
         let (lo, hi) = m.bounds()?;
         let n = m.triangles();
         let bytes = n as u64 * 3 * 16;
-        if bytes == 0 || bytes > self.max_buffer {
+        if bytes == 0 || bytes > self.max_buffer || n > MAX_GPU_TRIANGLES {
             return None;
         }
-        let _guard = self.lock.lock().ok()?;
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner()); // holds no state
 
         // Vertices: position + packed part colour.
         let mut verts: Vec<u8> = Vec::with_capacity(bytes as usize);
@@ -375,7 +382,7 @@ mod tests {
     /// Skipped (passes) on machines with no GPU, such as CI.
     #[test]
     fn gpu_matches_cpu_closely() {
-        let Some(g) = GpuRenderer::new() else {
+        let Some(g) = std::panic::catch_unwind(GpuRenderer::new).ok().flatten() else {
             eprintln!("no GPU adapter; skipped");
             return;
         };

@@ -17,7 +17,9 @@ pub const MAX_COLUMNS: usize = 3;
 pub fn layout(width: f32) -> (usize, f32) {
     let width = width.max(1.0);
     let min_tile = MIN_TILE.min(width).max((width - (MAX_COLUMNS as f32 - 1.0) * GAP) / MAX_COLUMNS as f32);
-    let cols = (((width + GAP) / (min_tile + GAP)).floor() as usize).clamp(1, MAX_COLUMNS);
+    // A small epsilon: (w + gap) / (min_tile + gap) is exactly 3.0 on paper above 790 px,
+    // but float rounding can land just under it.
+    let cols = (((width + GAP) / (min_tile + GAP) + 1e-3).floor() as usize).clamp(1, MAX_COLUMNS);
     let tile = (width - (cols as f32 - 1.0) * GAP) / cols as f32;
     (cols, tile.floor())
 }
@@ -43,5 +45,15 @@ mod tests {
         assert_eq!(layout(789.0).0, 2);
         assert_eq!(layout(790.0), (3, 250.0));
         assert_eq!(layout(2560.0), (3, 840.0));
+    }
+
+    #[test]
+    fn sweep_matches_the_css() {
+        for w in 100..4000 {
+            let (cols, tile) = layout(w as f32);
+            let want = if w >= 790 { 3 } else if w >= 520 { 2 } else { 1 };
+            assert_eq!(cols, want, "width {w}");
+            assert!(tile * cols as f32 + GAP * (cols as f32 - 1.0) <= w as f32, "width {w} overflows");
+        }
     }
 }

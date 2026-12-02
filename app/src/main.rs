@@ -206,7 +206,7 @@ impl Render for Previews {
 
         // Content width: the window less the grid's padding (16 px each side) and a scrollbar.
         let (_, tile_w) = grid::layout(f32::from(window.viewport_size().width) - 32.0 - 12.0);
-        let well_w = tile_w - 16.0;
+        let well_w = (tile_w - 16.0).max(0.0);
         let tiles = self.tiles.iter().enumerate().map(|(i, tile)| {
             let well = div()
                 .size(px(well_w))
