@@ -69,6 +69,8 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     pub easy_read: bool,
     pub level: Level,
+    /// The file names a set (or one was picked). A v0.1 file has none.
+    pub level_chosen: bool,
     pub appearance: Appearance,
     /// The setup wizard was finished or skipped.
     pub setup_done: bool,
@@ -90,6 +92,7 @@ impl Default for Settings {
             recent: Vec::new(),
             easy_read: false,
             level: Level::Intermediate,
+            level_chosen: false,
             appearance: Appearance::System,
             setup_done: false,
             fresh: false,
@@ -152,6 +155,7 @@ impl Settings {
                 "recent" => s.recent = v.split('|').filter(|x| !x.is_empty()).map(PathBuf::from).collect(),
                 "easy_read" => s.easy_read = v == "1",
                 "level" => {
+                    s.level_chosen = true;
                     s.level = match v {
                         "beginner" => Level::Beginner,
                         "advanced" => Level::Advanced,
@@ -190,7 +194,6 @@ impl Settings {
             format!("slicer={slicer}"),
             format!("recent={}", recent.join("|")),
             format!("easy_read={}", flag(self.easy_read)),
-            format!("level={}", self.level.key()),
             format!(
                 "appearance={}",
                 match self.appearance {
@@ -201,6 +204,9 @@ impl Settings {
             ),
             format!("setup={}", flag(self.setup_done)),
         ];
+        if self.level_chosen {
+            out.push(format!("level={}", self.level.key()));
+        }
         out.extend(self.other.iter().map(|(k, v)| format!("{k}={v}")));
         out.join("\n") + "\n"
     }
@@ -221,6 +227,7 @@ impl Settings {
     /// still be changed one by one afterwards.
     pub fn apply_level(&mut self, level: Level) {
         self.level = level;
+        self.level_chosen = true;
         (self.subfolders, self.sort) = match level {
             Level::Beginner => (false, Sort::Name),
             Level::Intermediate | Level::Advanced => (true, Sort::Newest),
@@ -287,6 +294,8 @@ mod tests {
     fn wizard_keys_round_trip_and_default_to_intermediate() {
         let s = Settings::parse("folder=C:\\x\n");
         assert_eq!(s.level, Level::Intermediate);
+        assert!(!s.level_chosen, "a v0.1 file has no set");
+        assert!(!s.to_text().contains("level="));
         assert_eq!(s.appearance, Appearance::System);
         assert!(!s.setup_done, "a v0.1 file has not seen the wizard");
         let mut s = s;

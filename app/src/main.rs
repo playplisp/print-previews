@@ -1107,24 +1107,35 @@ impl Render for Previews {
                     v.go_up(cx)
                 }
             }))
-            .on_action(cx.listener(|v, _: &Refresh, _, cx| v.reload(cx)))
+            .on_action(cx.listener(|v, _: &Refresh, _, cx| {
+                if v.wizard.is_none() {
+                    v.reload(cx)
+                }
+            }))
             .on_action(cx.listener(|v, _: &FocusFilter, window, cx| {
-                let h = v.filter.read(cx).focus_handle(cx);
-                window.focus(&h);
+                if v.wizard.is_none() {
+                    let h = v.filter.read(cx).focus_handle(cx);
+                    window.focus(&h);
+                }
             }))
             .on_action(cx.listener(|v, _: &FocusAddress, window, cx| {
-                let h = v.address.read(cx).focus_handle(cx);
-                window.focus(&h);
+                if v.wizard.is_none() {
+                    let h = v.address.read(cx).focus_handle(cx);
+                    window.focus(&h);
+                }
             }))
             .on_action(cx.listener(|v, _: &CloseMenu, _, cx| {
                 if v.menu.is_some() {
                     v.menu = None;
                     cx.notify();
                 } else if v.wizard.is_some() {
-                    v.close_wizard(true, cx);
+                    v.close_wizard(false, cx);
                 }
             }))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+                if v.wizard.is_some() {
+                    return;
+                }
                 if let Some(p) = paths.paths().first() {
                     let dir = if p.is_dir() { Some(p.clone()) } else { p.parent().map(Path::to_path_buf) };
                     if let Some(d) = dir {
@@ -1232,7 +1243,8 @@ fn tile_meta(level: Level, tile: &Tile) -> Option<String> {
     }
     match level {
         Level::Beginner => None,
-        Level::Intermediate => tile.info.split(" · ").next().filter(|s| !s.is_empty()).map(str::to_string),
+        // Until the render is done, a blank line keeps the tile from growing later.
+        Level::Intermediate => Some(tile.info.split(" · ").next().filter(|s| !s.is_empty()).unwrap_or("\u{a0}").to_string()),
         Level::Advanced => Some(match (tile.date.is_empty(), tile.info.is_empty()) {
             (_, true) => tile.date.to_string(),
             (true, false) => tile.info.to_string(),

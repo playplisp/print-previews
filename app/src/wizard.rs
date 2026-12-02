@@ -39,11 +39,14 @@ impl Previews {
         cx.notify();
     }
 
-    /// Close the wizard. On a first launch, "Skip, use defaults" puts back the Intermediate
-    /// set (the launch already started in it, `Settings::load`). Run again later, the
-    /// wizard only offers "Close", which keeps what the user has.
+    /// Close the wizard. On a first launch, "Skip, use defaults" puts every wizard choice
+    /// back to its default (the start folder stays). Run again later, the wizard only
+    /// offers "Close", and Escape always closes, both keeping what the user has.
     pub(crate) fn close_wizard(&mut self, skip: bool, cx: &mut Context<Self>) {
-        if skip && self.first_run() && self.settings.level != Level::Intermediate {
+        if skip && self.first_run() {
+            self.settings.appearance = Appearance::System;
+            self.settings.easy_read = false;
+            self.set_slicer(Slicer::Auto, cx);
             self.set_level(Level::Intermediate, cx);
         }
         self.wizard = None;
@@ -370,7 +373,8 @@ impl Previews {
     fn page_set(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let current = self.settings.level;
         let cards = Level::ALL.into_iter().map(|level| {
-            let on = level == current;
+            // A v0.1 file has no set yet: show none picked rather than claim one.
+            let on = self.settings.level_chosen && level == current;
             div()
                 .id(SharedString::from(format!("wiz-level-{}", level.name())))
                 .flex_1()

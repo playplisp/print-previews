@@ -95,10 +95,17 @@ fn find(windows: &[&str], mac: &[&str], linux: &[&str]) -> Option<PathBuf> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(path) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
-                candidates.extend(linux.iter().map(|l| dir.join(l)));
-            }
+        // PATH, then where AppImages are usually kept.
+        let mut dirs_to_try: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).collect())
+            .unwrap_or_default();
+        if let Some(home) = dirs::home_dir() {
+            dirs_to_try.push(home.join("Applications"));
+            dirs_to_try.push(home.join(".local/bin"));
+        }
+        dirs_to_try.push(PathBuf::from("/opt"));
+        for dir in dirs_to_try {
+            candidates.extend(linux.iter().map(|l| dir.join(l)));
         }
     }
     candidates.into_iter().find(|p| if cfg!(target_os = "macos") { p.exists() } else { p.is_file() })
@@ -115,11 +122,15 @@ fn find_cura() -> Option<PathBuf> {
         };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("UltiMaker Cura") {
+            // "UltiMaker Cura 5.x" since 5.3; "Ultimaker Cura 4.x/5.x" before, with Cura.exe.
+            if !name.to_ascii_lowercase().starts_with("ultimaker cura") {
                 continue;
             }
-            let exe = e.path().join("UltiMaker-Cura.exe");
-            if exe.is_file() && best.as_ref().is_none_or(|(n, _)| version_key(&name) > version_key(n)) {
+            let Some(exe) = ["UltiMaker-Cura.exe", "Cura.exe"].map(|x| e.path().join(x)).into_iter().find(|p| p.is_file())
+            else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(n, _)| version_key(&name) > version_key(n)) {
                 best = Some((name, exe));
             }
         }
