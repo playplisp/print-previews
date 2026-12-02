@@ -345,7 +345,9 @@ namespace ThreeMfPreviews
             return res;
         }
 
-        public static Bitmap Render(Mesh m, out string info)
+        public static Bitmap Render(Mesh m, out string info) { return Render(m, out info, -35, 28); }
+
+        public static Bitmap Render(Mesh m, out string info, double yawDeg, double elDeg)
         {
             int n = m.Part.Count;
             float[] V = m.V.ToArray();
@@ -362,7 +364,7 @@ namespace ThreeMfPreviews
                 maxX - minX, maxY - minY, maxZ - minZ, m.Unit, n);
 
             // view: yaw around Z, then look from the front (-Y) and above
-            double yaw = -35 * Math.PI / 180, el = 28 * Math.PI / 180;
+            double yaw = yawDeg * Math.PI / 180, el = elDeg * Math.PI / 180;
             double cy = Math.Cos(yaw), sy = Math.Sin(yaw), ce = Math.Cos(el), se = Math.Sin(el);
             float cx0 = (minX + maxX) / 2, cy0 = (minY + maxY) / 2, cz0 = (minZ + maxZ) / 2;
             float[] P = new float[V.Length]; // screen x, screen y(up), depth(toward camera)
@@ -481,9 +483,13 @@ namespace ThreeMfPreviews
     {
         public static void Make(string model, string icoPath, string pngPath)
         {
-            RenderResult r = Renderer.RenderFile(model);
-            if (r.Image == null) throw new Exception("could not render " + model + ": " + r.Error);
-            Bitmap src = Crop(r.Image);
+            // Stand the model up: turn it 90° about X so its top face looks at the viewer, then view it
+            // nearly head-on with a slight turn. A flat object reads better as an icon this way.
+            Mesh m = MeshLoader.Load(model);
+            if (m.Part.Count == 0) throw new Exception("no mesh in " + model);
+            for (int i = 0; i < m.V.Count; i += 3) { float y = m.V[i + 1], z = m.V[i + 2]; m.V[i + 1] = -z; m.V[i + 2] = y; }
+            string info;
+            Bitmap src = Crop(Renderer.Render(m, out info, -22, 10));
             if (pngPath != null) src.Save(pngPath, ImageFormat.Png);
             int[] sizes = { 256, 128, 64, 48, 32, 24, 16 };
             List<byte[]> pngs = new List<byte[]>();
