@@ -31,6 +31,7 @@ This file is the single source of truth for where P'lisp Model Previews is going
 | 2026-12-02 | v0.2 **shares** v0.1's `settings.txt` (same path, same keys, both ways) instead of migrating it once, so both versions can run side by side. Keys one version does not know are kept on save. `PP_SETTINGS` points test runs at another file. |
 | 2026-12-02 | Folder operations are ported to GPUI (section 5). A missing folder in the address bar shows a message in the status bar instead of v0.1's beep. |
 | 2026-12-02 | **Send to printer** covers OctoPrint and Mainsail (Moonraker): headless slice with the installed slicer, upload, and an optional start that always asks "Is the bed clear?" (6.9). |
+| 2026-12-02 | Load and render work is cached by **content hash** (`pp-cache`), with a **Clear cache** button in the Settings menu. |
 | 2026-12-01 | Cargo builds put `target/` on another drive through `CARGO_TARGET_DIR` set in the environment, never in the repo config, because CI has no such drive. |
 
 ## 3. v0.2 goals
@@ -50,7 +51,7 @@ One Cargo workspace:
 | `pp-mesh` | Load `.3mf` (with components, build items and production-extension paths), `.stl` (binary and ASCII), `.obj` (fan-triangulated, negative indices), and later `.zip` and STEP. Bounding box, volume, triangle count. | Pure Rust, no UI. Port of the v0.1 loaders. Golden tests on the v0.1 sample set. |
 | `pp-render` | Turn a mesh into a 640 px RGBA preview on the CPU. | Port of the v0.1 z-buffer (2× supersampled, one colour per part, outline on silhouettes and depth jumps). Deterministic: the **reference** for tests and the **fallback** when there is no usable GPU. |
 | `pp-gpu` | The same preview on the GPU. | wgpu off-screen: pass 1 draws at 2× into colour and depth; pass 2 finds outlines and box-downsamples. Read back as RGBA. Matches `pp-render` (a test checks coverage and mean colour). Measured 2026-12-02 on an RTX 3080: 2.5–14 ms per model against 50–150 ms on the CPU. The spin preview (6.6) uses it. Returns None (so the app uses `pp-render`) when there is no adapter, the adapter is software, or the mesh is too big for one buffer. `PP_NO_GPU=1` forces the CPU. |
-| `pp-cache` | Preview and metadata cache keyed by path, size, mtime and renderer version (content hash for slice results). | Platform cache dir through the `directories` crate. PNG files plus one small SQLite index. |
+| `pp-cache` | Preview and mesh cache keyed by **file content** (BLAKE3), so each file is loaded and rendered once. | Built 2026-12-02. `<OS cache dir>/print-previews/v1`: `idx/` maps path + size + time to the content hash (a warm folder reads no model files), `prev/<hash>-r<renderer>` holds the LZ4 preview and info line (or why it failed), `mesh/<hash>` the LZ4 triangle soup for the spin preview (up to 4M triangles). Atomic writes, 1 GB cap, least-recently-used trim. Measured on the demo set: a 151k-triangle 3MF loads in 158 ms cold and 4 ms from the cached mesh; a cached preview reads in about 1 ms. `PP_CACHE` points test runs elsewhere. |
 | `pp-watch` | Folder watching. | Lives in the app for now (`app/src/watch.rs`): `notify` crate, 800 ms debounce, keep unchanged tiles and the scroll position (as in v0.1). |
 | `pp-slicer` | Find installed slicers, open files in them, read printer profiles, run background slices. | Section 6.1 and 6.3. |
 | `print-previews` | The GPUI app. | Section 7. |
@@ -67,7 +68,7 @@ The render work runs on a thread pool sized to half the cores. Visible tiles go 
 - Folder watcher. Preview cache. Settings persist (read v0.1's `settings.txt` once to migrate).
 - Test modes kept as CLI flags: `--render`, `--shot`, `--icon`.
 
-State on 2026-12-02: everything above is in v0.2 except the preview cache (next) and the test-mode flags. `PP_SHOT` (`places`, `slicer`, `tile`, `sub`, `newest`, `filter=<text>`) opens the window in a known state for screenshots. Previews render in display order; visible-first ordering is still to do.
+State on 2026-12-02: everything above is in v0.2 except the test-mode flags. The preview cache has a **Settings** menu with its size, **Clear cache** and **Show cache folder**. `PP_SHOT` (`places`, `slicer`, `settings`, `tile`, `sub`, `newest`, `filter=<text>`) opens the window in a known state for screenshots. Previews render in display order; visible-first ordering is still to do.
 
 ## 6. Deferred features (v0.2)
 

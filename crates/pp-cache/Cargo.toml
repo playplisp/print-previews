@@ -1,0 +1,13 @@
+[package]
+name = "pp-cache"
+description = "Preview and mesh cache for P'lisp Model Previews, keyed by file content"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pp-mesh = { path = "../pp-mesh" }
+# "pure": Rust SIMD only, no C or assembly build step on any target.
+blake3 = { version = "1.5", features = ["pure"] }
+lz4_flex = "0.11"
+dirs = "6"

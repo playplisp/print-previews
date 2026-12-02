@@ -75,6 +75,7 @@ impl Tile {
 enum MenuKind {
     Places,
     Slicer,
+    Settings,
     Tile(PathBuf),
 }
 
@@ -92,6 +93,8 @@ enum MenuAct {
     RenderAgain(PathBuf),
     ChooseSlicer,
     SetSlicer(Slicer),
+    ClearCache,
+    RevealCache,
 }
 
 enum MenuItem {
@@ -123,6 +126,8 @@ struct Previews {
     queued: HashSet<Key>,
     workers: usize,
     slicer_name: String,
+    /// Bytes in the preview cache, measured when the Settings menu opens.
+    cache_size: Option<u64>,
     last_open: Option<(PathBuf, Instant)>,
     window_title: String,
 }
@@ -202,6 +207,7 @@ impl Previews {
             queued: HashSet::new(),
             workers: 0,
             slicer_name,
+            cache_size: None,
             last_open: None,
             window_title: String::new(),
         };
@@ -218,6 +224,7 @@ impl Previews {
             match part.trim() {
                 "places" => self.menu = Some(Menu { kind: MenuKind::Places, at: point(px(330.), px(80.)) }),
                 "slicer" => self.menu = Some(Menu { kind: MenuKind::Slicer, at: point(px(1000.), px(122.)) }),
+                "settings" => self.open_menu(MenuKind::Settings, point(px(1000.), px(122.)), cx),
                 "tile" => {
                     let listing = scan::scan(&self.folder, self.settings.subfolders, self.settings.sort);
                     if let Some(m) = listing.models.first() {
@@ -366,7 +373,7 @@ impl Previews {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        std::panic::catch_unwind(|| render_file(&path)).unwrap_or_else(|_| Err("could not read".into()))
+                        std::panic::catch_unwind(|| preview_file(&path)).unwrap_or_else(|_| Err("could not read".into()))
                     })
                     .await;
                 if this.update(cx, |v, cx| v.finish(generation, &key, result, cx)).is_err() {
@@ -404,6 +411,9 @@ impl Previews {
     }
 
     fn render_again(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(c) = cache() {
+            c.forget(path);
+        }
         let generation = self.generation;
         if let Some(t) = self.tiles.iter_mut().find(|t| t.key.path == path) {
             if self.queued.insert(t.key.clone()) {
@@ -497,6 +507,13 @@ impl Previews {
             MenuAct::RenderAgain(p) => self.render_again(&p, cx),
             MenuAct::ChooseSlicer => self.choose_slicer(cx),
             MenuAct::SetSlicer(s) => self.set_slicer(s, cx),
+            MenuAct::ClearCache => self.clear_cache(cx),
+            MenuAct::RevealCache => {
+                if let Some(c) = cache() {
+                    let _ = std::fs::create_dir_all(c.dir());
+                    cx.reveal_path(c.dir());
+                }
+            }
         }
         cx.notify();
     }
@@ -551,6 +568,19 @@ impl Previews {
                     },
                 ]
             }
+            MenuKind::Settings => {
+                let size = match (cache(), self.cache_size) {
+                    (None, _) => "Preview cache: off (no cache folder)".to_string(),
+                    (Some(_), None) => "Preview cache: measuring…".to_string(),
+                    (Some(_), Some(n)) => format!("Preview cache: {}", human_size(n)),
+                };
+                let mut items = vec![MenuItem::Label(size), MenuItem::Separator];
+                if cache().is_some() {
+                    items.push(act("Clear cache".into(), MenuAct::ClearCache));
+                    items.push(act("Show cache folder".into(), MenuAct::RevealCache));
+                }
+                items
+            }
             MenuKind::Tile(p) => vec![
                 act(format!("Open in {}", self.slicer_name), MenuAct::Open(p.clone())),
                 act(reveal_label().into(), MenuAct::Reveal(p.clone())),
@@ -562,8 +592,44 @@ impl Previews {
     }
 
     fn open_menu(&mut self, kind: MenuKind, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if matches!(kind, MenuKind::Settings) {
+            self.measure_cache(cx);
+        }
         self.menu = Some(Menu { kind, at });
         cx.notify();
+    }
+
+    /// Walk the cache folder on a background thread and show its size.
+    fn measure_cache(&mut self, cx: &mut Context<Self>) {
+        if cache().is_none() {
+            return;
+        }
+        self.cache_size = None;
+        cx.spawn(async move |this, cx| {
+            let n = cx.background_executor().spawn(async { cache().map(|c| c.size()).unwrap_or(0) }).await;
+            this.update(cx, |v, cx| {
+                v.cache_size = Some(n);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Delete the cache. Previews on screen stay; they are rendered again when next needed.
+    fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { cache().map(|c| c.clear()) }).await;
+            this.update(cx, |v, cx| {
+                v.cache_size = Some(0);
+                match result {
+                    Some(Err(e)) => v.notice(format!("Could not clear the cache: {e}"), cx),
+                    _ => v.notice("Preview cache cleared.", cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
@@ -598,17 +664,73 @@ fn reveal_label() -> &'static str {
     }
 }
 
-/// Load and render on a background thread. Returns a BGRA image for GPUI and the size line.
-fn render_file(path: &Path) -> Result<(Arc<RenderImage>, String), String> {
-    let mesh = pp_mesh::load(path).map_err(|e| e.to_string())?;
-    if mesh.triangles() == 0 {
-        return Err("no mesh".into());
+fn human_size(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.0} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.0} KB", n as f64 / 1024.0),
+        n => format!("{n} bytes"),
     }
+}
+
+/// The preview cache, opened once. None when the OS has no cache folder.
+static CACHE: std::sync::OnceLock<Option<pp_cache::Cache>> = std::sync::OnceLock::new();
+
+fn cache() -> Option<&'static pp_cache::Cache> {
+    CACHE
+        .get_or_init(|| pp_cache::default_dir().map(|d| pp_cache::Cache::new(d, pp_cache::DEFAULT_CAP)))
+        .as_ref()
+}
+
+/// The preview for one file, on a background thread: from the cache when this content
+/// was seen before, else loaded, rendered and stored. Returns a BGRA image for GPUI and
+/// the size line, or why there is no preview.
+fn preview_file(path: &Path) -> Result<(Arc<RenderImage>, String), String> {
+    let Some(c) = cache() else {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        return to_gpui(load_and_render(path, &bytes).0);
+    };
+    let (key, bytes) = c.key_for(path).map_err(|e| e.to_string())?;
+    if let Some(p) = c.preview(&key, pp_render::VERSION) {
+        return to_gpui(p);
+    }
+    let bytes = match bytes {
+        Some(b) => b,
+        None => std::fs::read(path).map_err(|e| e.to_string())?,
+    };
+    let (preview, mesh) = load_and_render(path, &bytes);
+    // A failure while the file is still being written is not a fact about its content.
+    let changed = std::fs::metadata(path).map(|m| m.len() != bytes.len() as u64).unwrap_or(true);
+    if !(changed && matches!(preview, pp_cache::Preview::Failed(_))) {
+        let _ = c.store_preview(&key, pp_render::VERSION, &preview);
+        if let Some(m) = &mesh {
+            let _ = c.store_mesh(&key, m);
+        }
+        c.note_write();
+    }
+    to_gpui(preview)
+}
+
+fn load_and_render(path: &Path, bytes: &[u8]) -> (pp_cache::Preview, Option<pp_mesh::Mesh>) {
+    let mesh = match pp_mesh::load_bytes(path, bytes) {
+        Ok(m) if m.triangles() > 0 => m,
+        Ok(_) => return (pp_cache::Preview::Failed("no mesh".into()), None),
+        Err(e) => return (pp_cache::Preview::Failed(e.to_string()), None),
+    };
     let view = pp_render::View::default();
     let p = gpu()
         .and_then(|g| g.render(&mesh, view, &pp_render::PALETTE))
         .unwrap_or_else(|| pp_render::render(&mesh, view, &pp_render::PALETTE));
-    let mut px = p.rgba;
+    let preview = pp_cache::Preview::Image { size: p.size as u32, rgba: p.rgba, info: pp_render::info(&mesh) };
+    (preview, Some(mesh))
+}
+
+/// Straight RGBA to the premultiplied BGRA image GPUI draws.
+fn to_gpui(p: pp_cache::Preview) -> Result<(Arc<RenderImage>, String), String> {
+    let (size, mut px, info) = match p {
+        pp_cache::Preview::Image { size, rgba, info } => (size, rgba, info),
+        pp_cache::Preview::Failed(msg) => return Err(msg),
+    };
     for c in px.as_chunks_mut::<4>().0 {
         // GPUI wants premultiplied BGRA
         let a = c[3] as u32;
@@ -617,9 +739,9 @@ fn render_file(path: &Path) -> Result<(Arc<RenderImage>, String), String> {
         c[1] = g as u8;
         c[2] = r as u8;
     }
-    let buf = image::RgbaImage::from_raw(p.size as u32, p.size as u32, px).ok_or("bad image size")?;
+    let buf = image::RgbaImage::from_raw(size, size, px).ok_or("bad image size")?;
     let frames: SmallVec<[image::Frame; 1]> = SmallVec::from_elem(image::Frame::new(buf), 1);
-    Ok((Arc::new(RenderImage::new(frames)), pp_render::info(&mesh)))
+    Ok((Arc::new(RenderImage::new(frames)), info))
 }
 
 /// A toolbar button.
@@ -736,6 +858,9 @@ impl Render for Previews {
                     .text_ellipsis()
                     .on_click(cx.listener(|v, e: &ClickEvent, _, cx| v.open_menu(MenuKind::Slicer, e.position(), cx))),
             )
+            .child(button("settings", "Settings ▾", false, &t).on_click(cx.listener(|v, e: &ClickEvent, _, cx| {
+                v.open_menu(MenuKind::Settings, e.position(), cx)
+            })))
             .child(button("easy-read", "Easy Read", easy, &t).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
                 v.settings.easy_read = !v.settings.easy_read;
                 v.settings.save();
@@ -901,7 +1026,7 @@ impl Render for Previews {
             let engine = match GPU.get() {
                 Some(Some(g)) => format!(" on {}", g.adapter_name),
                 Some(None) => " on the CPU".to_string(),
-                None => String::new(),
+                None => " from the cache".to_string(),
             };
             let models = if shown == total { format!("{total} models") } else { format!("{shown} of {total} models") };
             let folders = match self.folders.len() {

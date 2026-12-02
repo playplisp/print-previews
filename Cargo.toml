@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pp-mesh", "crates/pp-render", "crates/pp-gpu", "app"]
+members = ["crates/pp-mesh", "crates/pp-render", "crates/pp-gpu", "crates/pp-cache", "app"]
 exclude = ["patches"]
 
 # gpui 0.2.2 pulls xattr 0.2.3 (via zed-async-tar), which uses libc::ENOATTR. libc 0.2.190+

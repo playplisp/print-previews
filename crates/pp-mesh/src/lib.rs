@@ -92,16 +92,26 @@ pub fn is_model(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn extension(path: &Path) -> String {
+    path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
 pub fn load(path: &Path) -> Result<Mesh, Error> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
+    match extension(path).as_str() {
         "stl" => load_stl(&std::fs::read(path)?),
         "obj" => load_obj(&std::fs::read_to_string(path)?),
         "3mf" => load_3mf(std::fs::File::open(path)?),
+        other => Err(Error::Format(format!("unsupported file type: .{other}"))),
+    }
+}
+
+/// Load a file already read into memory; `path` only picks the format. The cache uses
+/// this so a file is read once for both its hash and its mesh.
+pub fn load_bytes(path: &Path, data: &[u8]) -> Result<Mesh, Error> {
+    match extension(path).as_str() {
+        "stl" => load_stl(data),
+        "obj" => load_obj(std::str::from_utf8(data).map_err(|e| Error::Format(format!("OBJ is not UTF-8: {e}")))?),
+        "3mf" => load_3mf(std::io::Cursor::new(data)),
         other => Err(Error::Format(format!("unsupported file type: .{other}"))),
     }
 }
