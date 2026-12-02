@@ -2,6 +2,7 @@
 //! setting, shows a grid of rendered previews for one folder, and opens a model in the
 //! slicer on click. The plan is docs/DESIGN.md.
 
+mod grid;
 mod slicer;
 mod theme;
 
@@ -19,7 +20,19 @@ use smallvec::SmallVec;
 use theme::{Mode, Theme};
 
 const APP_NAME: &str = "P'lisp Model Previews";
-const TILE: f32 = 300.0;
+
+/// The GPU renderer, made once on first use. None when there is no usable GPU.
+static GPU: std::sync::OnceLock<Option<pp_gpu::GpuRenderer>> = std::sync::OnceLock::new();
+
+fn gpu() -> Option<&'static pp_gpu::GpuRenderer> {
+    GPU.get_or_init(|| {
+        if std::env::var_os("PP_NO_GPU").is_some() {
+            return None;
+        }
+        std::panic::catch_unwind(pp_gpu::GpuRenderer::new).ok().flatten()
+    })
+    .as_ref()
+}
 
 struct Tile {
     path: PathBuf,
@@ -123,7 +136,10 @@ fn render_file(path: &Path) -> Result<(Arc<RenderImage>, String), String> {
     if mesh.triangles() == 0 {
         return Err("no mesh".into());
     }
-    let p = pp_render::render(&mesh, pp_render::View::default(), &pp_render::PALETTE);
+    let view = pp_render::View::default();
+    let p = gpu()
+        .and_then(|g| g.render(&mesh, view, &pp_render::PALETTE))
+        .unwrap_or_else(|| pp_render::render(&mesh, view, &pp_render::PALETTE));
     let mut px = p.rgba;
     for c in px.as_chunks_mut::<4>().0 {
         // GPUI wants premultiplied BGRA
@@ -188,9 +204,12 @@ impl Render for Previews {
                     })),
             );
 
+        // Content width: the window less the grid's padding (16 px each side) and a scrollbar.
+        let (_, tile_w) = grid::layout(f32::from(window.viewport_size().width) - 32.0 - 12.0);
+        let well_w = tile_w - 16.0;
         let tiles = self.tiles.iter().enumerate().map(|(i, tile)| {
             let well = div()
-                .size(px(TILE - 16.0))
+                .size(px(well_w))
                 .rounded(px(t.radius))
                 .bg(linear_gradient(180.0, linear_color_stop(t.well_top, 0.0), linear_color_stop(t.well_bottom, 1.0)))
                 .flex()
@@ -198,12 +217,12 @@ impl Render for Previews {
                 .justify_center()
                 .overflow_hidden();
             let well = match &tile.image {
-                Some(image) => well.child(img(image.clone()).size(px(TILE - 16.0)).object_fit(ObjectFit::Contain)),
+                Some(image) => well.child(img(image.clone()).size(px(well_w)).object_fit(ObjectFit::Contain)),
                 None => well.text_color(t.text_muted).child(if tile.failed { "No preview" } else { "Rendering…" }),
             };
             div()
                 .id(("tile", i))
-                .w(px(TILE))
+                .w(px(tile_w))
                 .p_2()
                 .flex()
                 .flex_col()
@@ -242,10 +261,15 @@ impl Render for Previews {
             .flex_1()
             .overflow_y_scroll()
             .p_4()
-            .child(div().flex().flex_row().flex_wrap().gap_3().children(tiles));
+            .child(div().flex().flex_row().flex_wrap().gap(px(grid::GAP)).children(tiles));
 
         let status = if self.status.is_empty() {
-            format!("{total} models · {done} rendered · click a model to open it")
+            let engine = match GPU.get() {
+                Some(Some(g)) => format!(" on {}", g.adapter_name),
+                Some(None) => " on the CPU".to_string(),
+                None => String::new(),
+            };
+            format!("{total} models · {done} rendered{engine} · click a model to open it")
         } else {
             self.status.to_string()
         };

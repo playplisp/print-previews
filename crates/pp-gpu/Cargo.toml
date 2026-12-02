@@ -1,0 +1,16 @@
+[package]
+name = "pp-gpu"
+description = "GPU preview renderer (wgpu, off-screen) that matches pp-render's look"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pp-mesh = { path = "../pp-mesh" }
+pp-render = { path = "../pp-render" }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl"] }
+pollster = "0.4"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

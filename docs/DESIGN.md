@@ -26,6 +26,8 @@ This file is the single source of truth for where P'lisp Model Previews is going
 | 2026-12-01 | Commits in this public repo use the project identity. No personal names in code, docs, commits or screenshots. Screenshots use neutral folders (for example `C:\Users\Public\Documents`). |
 | 2026-12-01 | v0.2 looks like playplisp.com's default **Neon Arcade** theme (section 7), with its fonts bundled (OFL). It has an **Easy Read** option (Atkinson Hyperlegible, bigger, higher contrast, no glow). |
 | 2026-12-01 | v0.2 has a skippable **setup wizard** (slicer, appearance, defaults) with **Beginner / Intermediate / Advanced** option sets. Skipping gives Intermediate. |
+| 2026-12-02 | Previews are drawn on the **GPU** (`pp-gpu`, wgpu), so the spin preview is fast. The CPU renderer stays as the test reference and the fallback. |
+| 2026-12-02 | The grid **sizes itself** like playplisp.com's apps list (YouTube-style rich grid: min 250 px, max 3 columns). The **size slider is removed**, and so are Ctrl/Cmd+plus and minus. |
 | 2026-12-01 | Cargo builds put `target/` on another drive through `CARGO_TARGET_DIR` set in the environment, never in the repo config, because CI has no such drive. |
 
 ## 3. v0.2 goals
@@ -43,7 +45,8 @@ One Cargo workspace:
 | Crate | Job | Notes |
 |---|---|---|
 | `pp-mesh` | Load `.3mf` (with components, build items and production-extension paths), `.stl` (binary and ASCII), `.obj` (fan-triangulated, negative indices), and later `.zip` and STEP. Bounding box, volume, triangle count. | Pure Rust, no UI. Port of the v0.1 loaders. Golden tests on the v0.1 sample set. |
-| `pp-render` | Turn a mesh into a 640 px RGBA preview. | Start with a port of the v0.1 CPU z-buffer (2× supersampled, one colour per part, outline on silhouettes and depth jumps). It is deterministic and testable. Move to GPU (wgpu offscreen) only for the spin preview. |
+| `pp-render` | Turn a mesh into a 640 px RGBA preview on the CPU. | Port of the v0.1 z-buffer (2× supersampled, one colour per part, outline on silhouettes and depth jumps). Deterministic: the **reference** for tests and the **fallback** when there is no usable GPU. |
+| `pp-gpu` | The same preview on the GPU. | wgpu off-screen: pass 1 draws at 2× into colour and depth; pass 2 finds outlines and box-downsamples. Read back as RGBA. Matches `pp-render` (a test checks coverage and mean colour). Measured 2026-12-02 on an RTX 3080: 2.5–14 ms per model against 50–150 ms on the CPU. The spin preview (6.6) uses it. Returns None (so the app uses `pp-render`) when there is no adapter, the adapter is software, or the mesh is too big for one buffer. `PP_NO_GPU=1` forces the CPU. |
 | `pp-cache` | Preview and metadata cache keyed by path, size, mtime and renderer version (content hash for slice results). | Platform cache dir through the `directories` crate. PNG files plus one small SQLite index. |
 | `pp-watch` | Folder watching. | `notify` crate, 800 ms debounce, keep unchanged tiles and the scroll position (as in v0.1). |
 | `pp-slicer` | Find installed slicers, open files in them, read printer profiles, run background slices. | Section 6.1 and 6.3. |
@@ -55,7 +58,7 @@ The render work runs on a thread pool sized to half the cores. Visible tiles go 
 
 - A grid of big tiles: preview, name, date, W × D × H in mm, triangle count.
 - Folder tiles, Up, address bar, Places (recent folders plus standard folders), Browse, drag a folder onto the window.
-- Filter by name (Ctrl/Cmd+F), sort by name or newest, include subfolders, size slider from 200 to 640 px.
+- Filter by name (Ctrl/Cmd+F), sort by name or newest, include subfolders. v0.1's size slider is **removed**: the grid sizes itself (section 7, Layout).
 - Click opens the model in the slicer. Slicer menu: auto-detect, choose a program, or use the OS default app.
 - Right-click: open, show in file manager, copy path, render again.
 - Folder watcher. Preview cache. Settings persist (read v0.1's `settings.txt` once to migrate).
@@ -91,7 +94,7 @@ Sort by name, date, size, triangle count, print time, or fit. Filter by format, 
 
 ### 6.6 Spin preview
 
-On hover, the model turns. Pre-render about 24 frames at 256 px on the GPU, cache them, and play them at 24 fps.
+On hover, the model turns, drawn live by `pp-gpu` (a few ms per frame). Keep the mesh's vertex buffer on the GPU while it spins, so each frame only changes the view. Without a GPU, pre-render about 24 frames at 256 px with `pp-render` instead.
 
 ### 6.7 Version grouping
 
@@ -142,13 +145,12 @@ Previews stay orange, so models read the same in both themes. Rendered previews 
 **Setup wizard.** On first launch a short wizard offers to set the app up. **"Skip, use defaults"** is on every page and closes it at once; it can be run again from the menu. Four pages:
 
 1. **Your slicer.** Detected slicers are listed (PrusaSlicer, Bambu Studio, OrcaSlicer, Cura, "system default app"). Pick one or browse to an exe/app.
-2. **Appearance.** Follow system / Light / Dark, Easy Read on or off, and tile size, each with a live preview tile.
+2. **Appearance.** Follow system / Light / Dark and Easy Read on or off, each with a live preview tile.
 3. **Your defaults.** Start folder, include subfolders, sort order, and the features from section 6 on or off.
 4. **Pick a set.** Three bundles, which fill pages 2 and 3 in one click and can still be changed:
 
 | Setting | Beginner | Intermediate | Advanced |
 |---|---|---|---|
-| Tile size | Large (300 px) | Medium (240 px) | Small (180 px), dense |
 | Tile details | name only | name, size | name, size, tris, date, print time, fit badge |
 | Subfolders | off | on, grouped | on, flat |
 | Sort | name | newest first | newest first, with versions grouped (6.7) |
@@ -161,7 +163,8 @@ The default when the wizard is skipped is **Intermediate**.
 
 **Layout.**
 
-- A slim title-bar toolbar: back/up, a breadcrumb path (click a crumb to jump, click empty space to type a path), search, sort, a size slider and a slicer menu.
+- A slim title-bar toolbar: back/up, a breadcrumb path (click a crumb to jump, click empty space to type a path), search, sort and a slicer menu. No size slider.
+- **The grid sizes itself**, the same way as the apps list on playplisp.com (`web/public/css/app-grid.css`, `.grid-rich`, modelled on YouTube's home-page grid): tiles are at least 250 px wide, the gap is 20 px, there are never more than 3 columns, and the columns stretch to fill the row. So 1 column below 520 px of content, 2 from 520 px, 3 from 790 px. Code: `app/src/grid.rs`.
 - A left sidebar that can be hidden: Recent, Favourites (pin any folder), Downloads, Desktop, Documents.
 - A virtualised grid (GPUI `uniform_list` by rows) so 10,000 tiles scroll smoothly. Keep decoded images only for tiles near the view, at tile size, and read the rest from the disk cache. (The tracer holds every 640 px image in memory, about 1.6 MB per model.)
 - A tile shows the preview, the name, and one line with date, size, print time and fit badge.
@@ -169,7 +172,7 @@ The default when the wizard is skipped is **Intermediate**.
 
 **Motion.** Previews fade in when they finish. Tiles move to their new places on add or remove, with a short animation (150 ms ease-out). Respect the OS reduced-motion setting.
 
-**Keyboard.** Arrow keys move the selection, Enter opens, Backspace goes up, Ctrl/Cmd+F searches, Ctrl/Cmd+plus and minus change the size, F5 refreshes, and Space shows a big preview.
+**Keyboard.** Arrow keys move the selection, Enter opens, Backspace goes up, Ctrl/Cmd+F searches, F5 refreshes, and Space shows a big preview.
 
 ## 8. Platforms and packaging
 
@@ -216,6 +219,6 @@ The repo owner adds these as **repository secrets** in GitHub settings, never in
 ## 10. Open questions
 
 1. GPUI on Windows and Linux is newer than on macOS. Spike M2 early and confirm text rendering, IME and HiDPI on all three.
-2. CPU or GPU previews for M1? The plan is CPU first (deterministic, already proven) and GPU for the spin preview only.
+2. ~~CPU or GPU previews?~~ Answered 2026-12-02: GPU for tiles and spin, CPU as the reference and fallback (section 2).
 3. Windows arm64: is a cross-compiled build enough, or does it need a test on real hardware before release?
 4. The site screenshot shared on 2026-12-01 showed pink accents and a wide display face, which is closer to the site's "Sunset Grid" theme. The request named Neon Arcade (the site's default), so section 7 uses Neon Arcade. A theme picker that offers the site's other themes is a later option.

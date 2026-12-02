@@ -1,11 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/pp-mesh", "crates/pp-render", "app"]
+members = ["crates/pp-mesh", "crates/pp-render", "crates/pp-gpu", "app"]
 exclude = ["patches"]
 
 # gpui 0.2.2 pulls xattr 0.2.3 (via zed-async-tar), which uses libc::ENOATTR. libc 0.2.190+
 # dropped that name on Linux, so the Linux build fails. patches/xattr maps it to ENODATA.
 # Remove this when gpui moves to xattr 1.x.
+#
+# Cargo.lock is also edited by hand: gpu-allocator 0.28 (wgpu's DX12 allocator) accepts
+# windows 0.53–0.62, but cargo resolves it to gpui's windows 0.61, which does not match
+# wgpu-hal's 0.62 and breaks the Windows build. The lock pins gpu-allocator to windows
+# 0.62.2. After a `cargo update`, check that line again.
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
 
