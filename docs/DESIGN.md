@@ -113,7 +113,10 @@ Toggle a colouring by face angle to the build plate: neutral below 45°, warm ab
 
 Requested 2026-12-02. Send a model straight to an OctoPrint or a Mainsail (Moonraker) printer. PrusaLink comes later through the same interface. It runs only on an explicit user action, never automatically. The connect, retry and stop rules match the project's one-tap printing pipeline, so both behave the same.
 
-1. **Printers.** Settings has a list of printers: name, kind (OctoPrint or Moonraker), URL. API keys go in the OS keychain (`keyring` crate). They never go in `settings.txt`, the log or the status bar.
+1. **Printers.** Settings has a list of printers: name, kind (OctoPrint or Moonraker/Mainsail), host URL, and a default slicing profile for files with no saved settings. API keys go in the OS keychain (`keyring` crate). They never go in `settings.txt`, the log or the status bar.
+   - **Import** (asked 2026-12-02): read the printer connections the installed slicers already have, where possible. PrusaSlicer and SuperSlicer keep them as physical printers (`physical_printer/*.ini`: `host_type`, `print_host`, `printhost_apikey`, preset names). OrcaSlicer keeps `print_host` in its machine presets. Cura keeps them in its OctoPrint plugin settings. The user sees the list and ticks which to import. An imported key is copied into the keychain. The slicer's own files are only read, never changed.
+   - **Own printers**: the user can add, edit and remove printers (host, type, API key, default profile), with a **Test connection** button.
+   - The setup wizard's slicer step (section 7) offers the import and the editor.
 2. **Action.** Right-click a model, then **Send to printer ▸ <name>**.
 3. **Slice.** Slice headless with the installed PrusaSlicer CLI, using the settings saved in the 3MF project (no profile override). An STL or OBJ has no settings, so the user picks a printer profile from the installed slicer (6.3) first. The G-code goes to a temp folder. The tile shows the progress.
 4. **Connect.** Check the printer first:
@@ -165,7 +168,7 @@ Previews stay orange, so models read the same in both themes. Rendered previews 
 
 **Setup wizard.** On first launch a short wizard offers to set the app up. **"Skip, use defaults"** is on every page and closes it at once; it can be run again from the menu. Four pages:
 
-1. **Your slicer.** Detected slicers are listed (PrusaSlicer, Bambu Studio, OrcaSlicer, Cura, "system default app"). Pick one or browse to an exe/app.
+1. **Your slicer.** Detected slicers are listed (PrusaSlicer, Bambu Studio, OrcaSlicer, Cura, "system default app"). Pick one or browse to an exe/app. Then **Your printers**: import the printer connections those slicers already have, or add your own (6.9). This part can be skipped.
 2. **Appearance.** Follow system / Light / Dark and Easy Read on or off, each with a live preview tile.
 3. **Your defaults.** Start folder, include subfolders, sort order, and the features from section 6 on or off.
 4. **Pick a set.** Three bundles, which fill pages 2 and 3 in one click and can still be changed:
