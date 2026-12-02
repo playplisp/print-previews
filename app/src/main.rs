@@ -37,6 +37,8 @@ use theme::{Mode, Theme};
 const APP_NAME: &str = "P'lisp Model Previews";
 /// A second click on the same model within this time does not open it again.
 const DOUBLE_OPEN_GUARD: Duration = Duration::from_secs(3);
+/// A press this soon after the window became active is the click that activated it.
+const ACTIVATING_CLICK: Duration = Duration::from_millis(400);
 /// How long a status-bar message stays before the counts come back.
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 
@@ -149,6 +151,11 @@ struct Previews {
     scroll_drag: Option<(Pixels, Pixels)>,
     /// `PP_SHOT=scrolled`: scroll part way down once the grid has laid out.
     scroll_when_ready: bool,
+    /// When the window last became the active window.
+    activated_at: Option<Instant>,
+    /// The current click is the one that brought the window to the front: it only focuses
+    /// the window, so it must not open a model or a folder.
+    activating_click: bool,
 }
 
 struct SpinState {
@@ -165,6 +172,12 @@ const SPIN_FRAME: Duration = Duration::from_millis(33);
 impl Previews {
     fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_activation(window, |v, window, _| {
+            if window.is_window_active() {
+                v.activated_at = Some(Instant::now());
+            }
+        })
+        .detach();
         let settings = Settings::load();
         let folder = start
             .or_else(|| settings.folder.clone().filter(|f| f.is_dir()))
@@ -247,6 +260,8 @@ impl Previews {
             spin_when_ready: false,
             scroll_drag: None,
             scroll_when_ready: false,
+            activated_at: None,
+            activating_click: false,
         };
         // Trim once at start, so many short sessions cannot grow the cache past its cap.
         cx.background_executor()
@@ -969,7 +984,6 @@ fn to_gpui(p: pp_cache::Preview) -> Result<(Arc<RenderImage>, String), String> {
     Ok((Arc::new(RenderImage::new(frames)), info))
 }
 
-/// A toolbar button.
 /// Where the grid's scrollbar thumb sits, in px. GPUI 0.2 draws no scrollbar of its own.
 #[derive(Clone, Copy)]
 struct Bar {
@@ -1004,6 +1018,7 @@ fn scrollbar(scroll: &ScrollHandle) -> Option<Bar> {
     Some(Bar { top: f32::from(bounds.origin.y), max, off, height, thumb_h, thumb_top })
 }
 
+/// A toolbar button.
 fn button(id: &'static str, label: impl Into<SharedString>, on: bool, t: &Theme) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -1191,7 +1206,11 @@ impl Render for Previews {
                                 .whitespace_nowrap()
                                 .child(name),
                         )
-                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.navigate(target.clone(), cx))),
+                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                            if !v.activating_click {
+                                v.navigate(target.clone(), cx)
+                            }
+                        })),
                 )
             })
             .collect();
@@ -1271,7 +1290,12 @@ impl Render for Previews {
                                 .child(meta),
                         )
                     })
-                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.open(open_path.clone(), false, cx)))
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        // The click that brings the window to the front only focuses it.
+                        if !v.activating_click {
+                            v.open(open_path.clone(), false, cx)
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |v, e: &MouseDownEvent, _, cx| {
@@ -1340,6 +1364,13 @@ impl Render for Previews {
                     // The track occludes the root, so it forwards drag moves itself.
                     .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| v.drag_scroll(e, cx)))
                     .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.end_scroll_drag(cx)))
+                    // It hides the scroller from the wheel too, so it scrolls the grid itself.
+                    .on_scroll_wheel(cx.listener(move |v, e: &ScrollWheelEvent, window, cx| {
+                        let dy = f32::from(e.delta.pixel_delta(window.line_height()).y);
+                        let off = (-f32::from(v.scroll.offset().y) - dy).clamp(0.0, bar.max);
+                        v.scroll.set_offset(point(px(0.), px(-off)));
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |v, e: &MouseDownEvent, _, cx| {
@@ -1396,6 +1427,12 @@ impl Render for Previews {
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| v.drag_scroll(e, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.end_scroll_drag(cx)))
+            // Runs before any tile sees the press. The window may report the activation just
+            // before the press or not yet, so both cases count.
+            .capture_any_mouse_down(cx.listener(|v, _: &MouseDownEvent, window, _| {
+                let recent = v.activated_at.take().is_some_and(|t| t.elapsed() < ACTIVATING_CLICK);
+                v.activating_click = recent || !window.is_window_active();
+            }))
             .on_action(cx.listener(|v, _: &GoUp, _, cx| {
                 if v.wizard.is_none() {
                     v.go_up(cx)
