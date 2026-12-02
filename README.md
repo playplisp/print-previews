@@ -1,14 +1,25 @@
 <img src="assets/icon.png" width="96" align="right" alt="">
 
-# Print Previews
+# P'lisp Model Previews
 
 A small Windows app that shows a big rendered preview of every `.3mf`, `.stl` and `.obj` file in a folder, so you can tell your prints apart at a glance. Click a model to open it in PrusaSlicer (or any slicer you pick).
 
-![Print Previews showing a folder of calculator parts](docs/screenshot.png)
+![P'lisp Model Previews showing a folder of calculator parts](docs/screenshot.png)
+
+With **Include subfolders** on and the size slider turned down, a whole project fits on one screen:
+
+![Smaller tiles, with models from every subfolder](docs/screenshot-subfolders.png)
+
+## Quick start
+
+1. Download `PlispModelPreviews.exe` (below) and double-click it.
+2. Pick a folder with **Places ▾**, **Browse…**, the address bar, or by dropping a folder onto the window.
+3. Click a model. It opens in PrusaSlicer.
+4. If you use another slicer, click **Slicer ▾ → Choose slicer…** once and pick its `.exe`.
 
 ## Download
 
-Get `PrintPreviews.exe` from the [latest release](../../releases/latest). It is one file with no installer. Put it anywhere and double-click it. It runs on Windows 10 and 11 with nothing else to install.
+Get `PlispModelPreviews.exe` from the [latest release](../../releases/latest). It is one file with no installer. Put it anywhere and double-click it. It runs on Windows 10 and 11 with nothing else to install.
 
 Windows SmartScreen may warn the first time, because the file is not code-signed. Click **More info**, then **Run anyway**.
 
@@ -32,9 +43,13 @@ The app is one C# file that builds with the C# compiler that ships with Windows 
 build.cmd
 ```
 
-The result is `out\PrintPreviews.exe`.
+The result is `out\PlispModelPreviews.exe`.
 
-The icon is the p'lisp dummy calculator, stood upright and rendered by the app's own renderer. `PrintPreviews.exe --icon model.3mf icon.ico icon.png` makes it again.
+The icon is the p'lisp dummy calculator, stood upright and rendered by the app's own renderer. `PlispModelPreviews.exe --icon model.3mf icon.ico icon.png` makes it again.
+
+## What's next
+
+Version 0.1 is the Windows app, and it is feature-complete. Version 0.2 is a rewrite in Rust with GPUI for Windows, macOS and Linux. It follows the system light or dark theme and adds print-time estimates, a "fits your printer" check, and more. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Releases
 

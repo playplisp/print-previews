@@ -1,4 +1,4 @@
-// Print Previews: a small Windows browser for .3mf, .stl and .obj files.
+// P'lisp Model Previews: a small Windows browser for .3mf, .stl and .obj files.
 // Shows a large rendered preview of every model in a folder. Click a tile to open it in your slicer.
 // Build: build.cmd (uses the .NET Framework 4.x csc.exe that ships with Windows).
 using System;
@@ -17,6 +17,13 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Xml;
+
+[assembly: System.Reflection.AssemblyTitle("P'lisp Model Previews")]
+[assembly: System.Reflection.AssemblyProduct("P'lisp Model Previews")]
+[assembly: System.Reflection.AssemblyDescription("Big rendered previews of 3MF, STL and OBJ files")]
+[assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 p'lisp. MIT License.")]
+[assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.1.0.0")]
 
 namespace ThreeMfPreviews
 {
@@ -49,6 +56,7 @@ namespace ThreeMfPreviews
                 // Self-test: --shot <folder> <out.png> — open the window, wait for previews, save a screenshot, exit.
                 MainForm sf = new MainForm(args[1]);
                 sf.ShotPath = args[2]; if (args.Length >= 4) sf.ShotDelay = int.Parse(args[3]);
+                if (args.Length >= 5) sf.ShotSetup(int.Parse(args[4]), args.Length >= 6 ? args[5] : "", args.Length >= 7 && args[6] == "sub");
                 Application.Run(sf);
                 return;
             }
@@ -802,7 +810,7 @@ namespace ThreeMfPreviews
         readonly string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         TextBox address, search;
         Button up, browse, places, slicerButton;
-        public const string AppName = "Print Previews";
+        public const string AppName = "P'lisp Model Previews";
         ComboBox sort;
         TrackBar sizeBar;
         CheckBox subfolders;
@@ -816,6 +824,7 @@ namespace ThreeMfPreviews
         float dpi = 1;
         Tile menuTile;
         public string ShotPath; public int ShotDelay;
+        public void ShotSetup(int size, string filter, bool sub) { sizeBar.Value = size; subfolders.Checked = sub; search.Text = filter; }
         void TakeShot(string shot) { using (Bitmap b = new Bitmap(Width, Height)) { DrawToBitmap(b, new Rectangle(0, 0, Width, Height)); b.Save(shot, ImageFormat.Png); } Close(); }
         protected override void OnShown(EventArgs e) { base.OnShown(e); Pump(); }
         string lastOpened; DateTime lastOpenedAt;
