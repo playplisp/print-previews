@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
 members = ["crates/pp-mesh", "crates/pp-render", "app"]
+exclude = ["patches"]
+
+# gpui 0.2.2 pulls xattr 0.2.3 (via zed-async-tar), which uses libc::ENOATTR. libc 0.2.190+
+# dropped that name on Linux, so the Linux build fails. patches/xattr maps it to ENODATA.
+# Remove this when gpui moves to xattr 1.x.
+[patch.crates-io]
+xattr = { path = "patches/xattr" }
 
 [workspace.package]
 version = "0.2.0-dev"
