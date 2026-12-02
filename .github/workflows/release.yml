@@ -1,6 +1,7 @@
 name: release
 
-# Runs only for version tags (and by hand), to keep Windows runner minutes low.
+# Runs only for version tags (and by hand), to keep Windows and macOS runner minutes low.
+# Builds the v0.2 app for Windows, macOS and Linux and attaches all three to one release.
 on:
   push:
     tags: ["v*"]
@@ -11,23 +12,106 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: windows-x64
+          - os: macos-latest
+            asset: macos-arm64
+          # The oldest supported Ubuntu runner, so the binary runs on older glibc too.
+          - os: ubuntu-22.04
+            asset: linux-x64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
+      - name: System libraries for GPUI
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Build
-        shell: cmd
-        run: build.cmd
+        run: cargo build --release --locked -p plisp-model-previews
 
-      - name: Upload build
-        uses: actions/upload-artifact@v4
-        with:
-          name: PlispModelPreviews
-          path: out/PlispModelPreviews.exe
-
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Package
         shell: bash
+        run: |
+          set -euo pipefail
+          # A hand run from a branch has a ref name with slashes in it.
+          ref="${GITHUB_REF_NAME//\//-}"
+          name="PlispModelPreviews-${ref}-${{ matrix.asset }}"
+          mkdir -p dist
+          case "${{ runner.os }}" in
+            Windows)
+              cp target/release/plisp-model-previews.exe "dist/$name.exe"
+              ;;
+            macOS)
+              app="dist/P'lisp Model Previews.app"
+              mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+              cp target/release/plisp-model-previews "$app/Contents/MacOS/"
+              # Icon: assets/icon.png scaled into an .icns.
+              mkdir icon.iconset
+              for s in 16 32 128 256 512; do
+                sips -z $s $s assets/icon.png --out icon.iconset/icon_${s}x${s}.png >/dev/null
+                d=$((s * 2))
+                sips -z $d $d assets/icon.png --out icon.iconset/icon_${s}x${s}@2x.png >/dev/null
+              done
+              iconutil -c icns icon.iconset -o "$app/Contents/Resources/icon.icns"
+              version="${ref#v}"
+              cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>P'lisp Model Previews</string>
+            <key>CFBundleDisplayName</key><string>P'lisp Model Previews</string>
+            <key>CFBundleIdentifier</key><string>com.playplisp.modelpreviews</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleExecutable</key><string>plisp-model-previews</string>
+            <key>CFBundleIconFile</key><string>icon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+              # Ad-hoc signature only: Apple Silicon will not run an unsigned binary at all.
+              codesign --force --deep --sign - "$app"
+              (cd dist && ditto -c -k --keepParent "P'lisp Model Previews.app" "$name.zip")
+              rm -rf "$app"
+              ;;
+            Linux)
+              mkdir -p "dist/$name"
+              cp target/release/plisp-model-previews assets/icon.png "dist/$name/"
+              tar -C dist -czf "dist/$name.tar.gz" "$name"
+              rm -rf "dist/$name"
+              ;;
+          esac
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/PlispModelPreviews.exe --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

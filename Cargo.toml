@@ -15,7 +15,7 @@ exclude = ["patches"]
 xattr = { path = "patches/xattr" }
 
 [workspace.package]
-version = "0.2.0-dev"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"

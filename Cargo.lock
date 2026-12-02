@@ -4111,7 +4111,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plisp-model-previews"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -4222,7 +4222,7 @@ dependencies = [
 
 [[package]]
 name = "pp-cache"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "dirs 6.0.0",
@@ -4232,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "pp-gpu"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "image",
  "pollster 0.4.0",
@@ -4243,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "pp-mesh"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "quick-xml 0.37.5",
  "zip",
@@ -4251,7 +4251,7 @@ dependencies = [
 
 [[package]]
 name = "pp-render"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "pp-mesh",
 ]

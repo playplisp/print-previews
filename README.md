@@ -2,58 +2,75 @@
 
 # P'lisp Model Previews
 
-A small Windows app that shows a big rendered preview of every `.3mf`, `.stl` and `.obj` file in a folder, so you can tell your prints apart at a glance. Click a model to open it in PrusaSlicer (or any slicer you pick).
+A small app that shows a big rendered preview of every `.3mf`, `.stl` and `.obj` file in a folder, so you can tell your prints apart at a glance. Click a model to open it in PrusaSlicer (or any slicer you pick).
 
-![P'lisp Model Previews showing a folder of calculator parts](docs/screenshot.png)
+![P'lisp Model Previews showing a folder of calculator parts](docs/screenshot-v0.2.png)
 
-With **Include subfolders** on and the size slider turned down, a whole project fits on one screen:
+With **Include subfolders** on, every model below the folder shows in one list, newest first:
 
-![Smaller tiles, with models from every subfolder](docs/screenshot-subfolders.png)
-
-## Quick start
-
-1. Download `PlispModelPreviews.exe` (below) and double-click it.
-2. Pick a folder with **Places ▾**, **Browse…**, the address bar, or by dropping a folder onto the window.
-3. Click a model. It opens in PrusaSlicer.
-4. If you use another slicer, click **Slicer ▾ → Choose slicer…** once and pick its `.exe`.
+![Models from every subfolder in one list](docs/screenshot-v0.2-subfolders.png)
 
 ## Download
 
-Get `PlispModelPreviews.exe` from the [latest release](../../releases/latest). It is one file with no installer. Put it anywhere and double-click it. It runs on Windows 10 and 11 with nothing else to install.
+Get it from the [releases page](../../releases/latest). Each release has one file per system:
 
-Windows SmartScreen may warn the first time, because the file is not code-signed. Click **More info**, then **Run anyway**.
+| System | File | Notes |
+|---|---|---|
+| Windows 10 and 11 (64-bit) | `PlispModelPreviews-<version>-windows-x64.exe` | One file, no installer. Double-click it. |
+| macOS 11 or later, Apple silicon (M1 and later) | `PlispModelPreviews-<version>-macos-arm64.zip` | Unzip, then drag the app to Applications. |
+| Linux, 64-bit (X11 or Wayland) | `PlispModelPreviews-<version>-linux-x64.tar.gz` | Unpack and run `plisp-model-previews`. Needs a desktop with Vulkan or Mesa drivers and glibc 2.35 or later (Ubuntu 22.04 and newer). |
+
+The builds are not code-signed yet, so each system warns the first time:
+
+- **Windows:** SmartScreen may say "Windows protected your PC". Click **More info**, then **Run anyway**.
+- **macOS:** right-click the app, choose **Open**, then **Open** again. Or open **System Settings ▸ Privacy & Security** and click **Open Anyway**.
+
+## Quick start
+
+1. Open the app. A short setup asks for your slicer, your look and how much detail you want. **Skip** gives sensible defaults.
+2. Pick a folder with **Places ▾**, **Browse…**, the address bar, or by dropping a folder onto the window.
+3. Click a model. It opens in your slicer.
 
 ## What it does
 
-- **Big previews.** Each model is rendered from its mesh at 640 px, in a three-quarter view with one colour per part. It does not stretch the small thumbnail inside a 3MF file. If a 3MF has no mesh it can read, the app shows the file's own thumbnail.
-- **Click to open.** A click opens the model in PrusaSlicer. Use **Slicer ▾** to pick another program, such as Bambu Studio, OrcaSlicer or Cura, or to use whatever Windows opens each file type with.
-- **Watches the folder.** New, deleted, renamed and re-saved files show up on their own in about a second.
-- **Explorer-style browsing.** Folder tiles, **↑ Up**, an address bar, **Places** (recent folders, Downloads, Desktop, Documents) and drag-and-drop of a folder onto the window.
-- **Filter, sort and size.** Filter by name (Ctrl+F), sort by name or newest first, include subfolders, and a size slider from 200 to 640 px.
-- **Size at a glance.** Each tile shows the model's width × depth × height and triangle count.
-- **Right-click** a model to show it in Explorer, copy its path or render it again.
+- **Big previews, drawn on the GPU.** Each model is rendered from its mesh in a three-quarter view, with one colour per part. Without a usable GPU it renders on the CPU instead.
+- **Spin on hover.** Rest the pointer on a model and it turns, so you can see the back. This needs a GPU.
+- **Click to open.** **Opens in ▾** picks PrusaSlicer, Bambu Studio, OrcaSlicer, Cura or any other program, or the system's default app.
+- **Watches the folder.** New, deleted, renamed and re-saved files show up on their own.
+- **File-manager browsing.** Folder tiles, **Up** (or Backspace), an address bar, **Places** (recent folders, Downloads, Desktop, Documents) and drag-and-drop of a folder onto the window.
+- **Filter and sort.** Filter by name (Ctrl+F, ⌘F on a Mac), sort by name or newest first, and include subfolders.
+- **A grid that fits the window.** One to six columns, centred on wide screens, with a scrollbar and a **↑ Top** button.
+- **Size at a glance.** Each tile shows the model's width × depth × height.
+- **Right-click** a model to show it in Explorer, Finder or the file manager, copy its path, or render it again.
+- **Light, dark and Easy Read.** It follows the system theme. **Easy Read** switches to the Atkinson Hyperlegible font, larger text and stronger contrast.
 
-Previews are cached in `%LOCALAPPDATA%\print-previews\cache`, so a folder opens instantly the second time. Settings live next to the cache in `settings.txt`. Delete that folder to reset everything.
+Previews are cached, so a folder opens instantly the second time. **Settings ▾ ▸ Clear cache** empties it.
+
+| | Settings | Preview cache |
+|---|---|---|
+| Windows | `%LOCALAPPDATA%\print-previews\settings.txt` | `%LOCALAPPDATA%\print-previews` |
+| macOS | `~/Library/Application Support/print-previews/settings.txt` | `~/Library/Caches/print-previews` |
+| Linux | `~/.local/share/print-previews/settings.txt` | `~/.cache/print-previews` |
 
 ## Build from source
 
-The app is one C# file that builds with the C# compiler that ships with Windows (.NET Framework 4.8). No SDK or Visual Studio is needed.
+You need Rust 1.88 or later. On Linux, also install the GPUI system libraries (the list is in `.github/workflows/ci.yml`).
 
 ```
-build.cmd
+cargo build --release -p plisp-model-previews
 ```
 
-The result is `out\PlispModelPreviews.exe`.
+The result is `target/release/plisp-model-previews` (`.exe` on Windows). Windows release builds open without a console window.
 
-The icon is the p'lisp dummy calculator, stood upright and rendered by the app's own renderer. `PlispModelPreviews.exe --icon model.3mf icon.ico icon.png` makes it again.
+The plan and the design decisions are in [docs/DESIGN.md](docs/DESIGN.md).
 
-## What's next
+## Version 0.1
 
-Version 0.1 is the Windows app, and it is feature-complete. Version 0.2 is a rewrite in Rust with GPUI for Windows, macOS and Linux. It follows the system light or dark theme and adds print-time estimates, a "fits your printer" check, and more. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
+Version 0.1 was a Windows-only C# app. Its source is still in `src/`, and `build.cmd` builds it. Its download is the [v0.1.0 release](../../releases/tag/v0.1.0).
 
 ## Releases
 
-Push a tag like `v0.1.0`. The release workflow builds the exe on a Windows runner and attaches it to a GitHub release.
+Push a tag like `v0.2.0`. The release workflow builds the app on Windows, macOS and Linux runners and attaches all three files to one GitHub release.
 
 ## License
 
