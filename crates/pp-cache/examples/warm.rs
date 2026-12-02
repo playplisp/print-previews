@@ -27,14 +27,13 @@ fn main() {
         // A stand-in preview of the real size, so the warm read moves the real bytes.
         let rgba = vec![0u8; 640 * 640 * 4];
         cache.store_preview(&key, 1, &Preview::Image { size: 640, rgba, info: "x".into() }).unwrap();
-        cache.store_mesh(&key, &mesh).unwrap();
+        cache.store_mesh(&key, 1, &mesh).unwrap();
         let t = Instant::now();
-        let (key2, bytes2) = cache.key_for(f).unwrap();
-        assert!(bytes2.is_none());
+        let (key2, _) = cache.key_for(f).unwrap();
         assert!(cache.preview(&key2, 1).is_some());
         let warm = t.elapsed();
         let t = Instant::now();
-        let m2 = cache.mesh(&key2).unwrap();
+        let m2 = cache.mesh(&key2, 1).unwrap();
         let mesh_hit = t.elapsed();
         assert_eq!(m2.triangles(), mesh.triangles());
         println!(

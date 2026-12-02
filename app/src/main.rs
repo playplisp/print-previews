@@ -122,7 +122,8 @@ struct Previews {
     generation: u64,
     /// Only the newest scan is applied.
     scan_seq: u64,
-    queue: VecDeque<(u64, Key)>,
+    /// (generation, file, force): force skips the cache lookup ("Render again").
+    queue: VecDeque<(u64, Key, bool)>,
     queued: HashSet<Key>,
     workers: usize,
     slicer_name: String,
@@ -211,6 +212,14 @@ impl Previews {
             last_open: None,
             window_title: String::new(),
         };
+        // Trim once at start, so many short sessions cannot grow the cache past its cap.
+        cx.background_executor()
+            .spawn(async {
+                if let Some(c) = cache() {
+                    c.trim();
+                }
+            })
+            .detach();
         this.navigate(folder, cx);
         this.screenshot_setup(cx);
         this
@@ -333,7 +342,7 @@ impl Previews {
         // again if they come back unchanged.
         let present: HashSet<&Key> = self.tiles.iter().map(|t| &t.key).collect();
         let queued = &mut self.queued;
-        self.queue.retain(|(_, k)| {
+        self.queue.retain(|(_, k, _)| {
             let keep = present.contains(k);
             if !keep {
                 queued.remove(k);
@@ -343,7 +352,7 @@ impl Previews {
         let generation = self.generation;
         for t in &self.tiles {
             if t.image.is_none() && !t.failed && self.queued.insert(t.key.clone()) {
-                self.queue.push_back((generation, t.key.clone()));
+                self.queue.push_back((generation, t.key.clone(), false));
             }
         }
         self.spawn_workers(cx);
@@ -368,12 +377,12 @@ impl Previews {
                     })
                     .ok()
                     .flatten();
-                let Some((generation, key)) = job else { break };
+                let Some((generation, key, force)) = job else { break };
                 let path = key.path.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        std::panic::catch_unwind(|| preview_file(&path)).unwrap_or_else(|_| Err("could not read".into()))
+                        std::panic::catch_unwind(|| preview_file(&path, force)).unwrap_or_else(|_| Err("could not read".into()))
                     })
                     .await;
                 if this.update(cx, |v, cx| v.finish(generation, &key, result, cx)).is_err() {
@@ -411,16 +420,13 @@ impl Previews {
     }
 
     fn render_again(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if let Some(c) = cache() {
-            c.forget(path);
-        }
         let generation = self.generation;
         if let Some(t) = self.tiles.iter_mut().find(|t| t.key.path == path) {
             if self.queued.insert(t.key.clone()) {
                 t.image = None;
                 t.failed = false;
                 t.info = "".into();
-                self.queue.push_front((generation, t.key.clone()));
+                self.queue.push_front((generation, t.key.clone(), true));
             }
         }
         self.spawn_workers(cx);
@@ -620,11 +626,14 @@ impl Previews {
     fn clear_cache(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async { cache().map(|c| c.clear()) }).await;
-            this.update(cx, |v, cx| {
-                v.cache_size = Some(0);
-                match result {
-                    Some(Err(e)) => v.notice(format!("Could not clear the cache: {e}"), cx),
-                    _ => v.notice("Preview cache cleared.", cx),
+            this.update(cx, |v, cx| match result {
+                Some(Err(e)) => {
+                    v.notice(format!("Could not clear the cache: {e}"), cx);
+                    v.measure_cache(cx);
+                }
+                _ => {
+                    v.cache_size = Some(0);
+                    v.notice("Preview cache cleared.", cx);
                 }
             })
             .ok();
@@ -685,31 +694,41 @@ fn cache() -> Option<&'static pp_cache::Cache> {
 /// The preview for one file, on a background thread: from the cache when this content
 /// was seen before, else loaded, rendered and stored. Returns a BGRA image for GPUI and
 /// the size line, or why there is no preview.
-fn preview_file(path: &Path) -> Result<(Arc<RenderImage>, String), String> {
+fn preview_file(path: &Path, force: bool) -> Result<(Arc<RenderImage>, String), String> {
     let Some(c) = cache() else {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         return to_gpui(load_and_render(path, &bytes).0);
     };
-    let (key, bytes) = c.key_for(path).map_err(|e| e.to_string())?;
-    if let Some(p) = c.preview(&key, pp_render::VERSION) {
-        return to_gpui(p);
-    }
-    let bytes = match bytes {
-        Some(b) => b,
-        None => std::fs::read(path).map_err(|e| e.to_string())?,
+    let (key, bytes) = if force {
+        c.rehash(path).map_err(|e| e.to_string())?
+    } else {
+        let (key, bytes) = c.key_for(path).map_err(|e| e.to_string())?;
+        if let Some(p) = c.preview(&key, PREVIEW_VERSION) {
+            return to_gpui(p);
+        }
+        match bytes {
+            Some(bytes) => (key, bytes),
+            // An index hit whose preview is gone: read the file again, so the entry is
+            // stored under the key of what is on disk now, not what the index says.
+            None => c.rehash(path).map_err(|e| e.to_string())?,
+        }
     };
     let (preview, mesh) = load_and_render(path, &bytes);
+    let len = bytes.len() as u64;
+    drop(bytes);
     // A failure while the file is still being written is not a fact about its content.
-    let changed = std::fs::metadata(path).map(|m| m.len() != bytes.len() as u64).unwrap_or(true);
+    let changed = std::fs::metadata(path).map(|m| m.len() != len).unwrap_or(true);
     if !(changed && matches!(preview, pp_cache::Preview::Failed(_))) {
-        let _ = c.store_preview(&key, pp_render::VERSION, &preview);
+        let _ = c.store_preview(&key, PREVIEW_VERSION, &preview);
         if let Some(m) = &mesh {
-            let _ = c.store_mesh(&key, m);
+            let _ = c.store_mesh(&key, pp_mesh::VERSION, m);
         }
-        c.note_write();
     }
     to_gpui(preview)
 }
+
+/// A cached preview depends on both the loader and the renderer.
+const PREVIEW_VERSION: u32 = (pp_render::VERSION << 16) | pp_mesh::VERSION;
 
 fn load_and_render(path: &Path, bytes: &[u8]) -> (pp_cache::Preview, Option<pp_mesh::Mesh>) {
     let mesh = match pp_mesh::load_bytes(path, bytes) {

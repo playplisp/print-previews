@@ -10,6 +10,9 @@ use std::path::Path;
 
 use quick_xml::events::{BytesStart, Event};
 
+/// Bump when a loader fix changes the mesh a file gives, so cached meshes and previews
+/// made by the old loader are not reused.
+pub const VERSION: u32 = 1;
 /// Stop adding triangles past this count (about 720 MB of vertices).
 pub const MAX_TRIANGLES: usize = 20_000_000;
 /// Largest uncompressed .model part read from a 3MF (guards against zip bombs).
