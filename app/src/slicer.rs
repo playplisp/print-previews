@@ -41,11 +41,12 @@ fn find_prusa() -> Option<PathBuf> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(path) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path) {
+            for dir in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
                 candidates.push(dir.join("prusa-slicer"));
                 candidates.push(dir.join("PrusaSlicer"));
             }
         }
     }
-    candidates.into_iter().find(|p| p.exists())
+    // A macOS .app is a directory; everything else must be a file.
+    candidates.into_iter().find(|p| if cfg!(target_os = "macos") { p.exists() } else { p.is_file() })
 }
