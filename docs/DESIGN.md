@@ -30,6 +30,7 @@ This file is the single source of truth for where P'lisp Model Previews is going
 | 2026-12-02 | The grid **sizes itself** like playplisp.com's apps list (YouTube-style rich grid: min 250 px, max 3 columns). The **size slider is removed**, and so are Ctrl/Cmd+plus and minus. |
 | 2026-12-02 | v0.2 **shares** v0.1's `settings.txt` (same path, same keys, both ways) instead of migrating it once, so both versions can run side by side. Keys one version does not know are kept on save. `PP_SETTINGS` points test runs at another file. |
 | 2026-12-02 | Folder operations are ported to GPUI (section 5). A missing folder in the address bar shows a message in the status bar instead of v0.1's beep. |
+| 2026-12-02 | **Send to printer** covers OctoPrint and Mainsail (Moonraker): headless slice with the installed slicer, upload, and an optional start that always asks "Is the bed clear?" (6.9). |
 | 2026-12-01 | Cargo builds put `target/` on another drive through `CARGO_TARGET_DIR` set in the environment, never in the repo config, because CI has no such drive. |
 
 ## 3. v0.2 goals
@@ -108,9 +109,25 @@ Group files whose names differ only in a version suffix (`v1`, `v2`, ` (1)`, `_f
 
 Toggle a colouring by face angle to the build plate: neutral below 45°, warm above it, red above 60°. Use the GPU path or a second CPU render.
 
-### 6.9 Send to printer
+### 6.9 Send to printer (OctoPrint and Mainsail)
 
-Send a sliced file to PrusaLink or OctoPrint. Only by explicit user action, never automatic. API keys go in the OS keychain (`keyring` crate) and never in `settings`.
+Requested 2026-12-02. Send a model straight to an OctoPrint or a Mainsail (Moonraker) printer. PrusaLink comes later through the same interface. It runs only on an explicit user action, never automatically. The connect, retry and stop rules match the project's one-tap printing pipeline, so both behave the same.
+
+1. **Printers.** Settings has a list of printers: name, kind (OctoPrint or Moonraker), URL. API keys go in the OS keychain (`keyring` crate). They never go in `settings.txt`, the log or the status bar.
+2. **Action.** Right-click a model, then **Send to printer ▸ <name>**.
+3. **Slice.** Slice headless with the installed PrusaSlicer CLI, using the settings saved in the 3MF project (no profile override). An STL or OBJ has no settings, so the user picks a printer profile from the installed slicer (6.3) first. The G-code goes to a temp folder. The tile shows the progress.
+4. **Connect.** Check the printer first:
+   - OctoPrint: `GET /api/connection`. If it is closed, `POST /api/connection` with `connect`.
+   - Moonraker: `GET /printer/info` must say `ready`.
+   - If the printer still does not answer, show "Turn the printer on and check its USB cable", with one **Retry** button. There are no automatic retry loops.
+5. **Upload.** OctoPrint: `POST /api/files/local`. Moonraker: `POST /server/files/upload`. Upload only is the default.
+6. **Start (optional).** Every start asks "Is the bed clear?" and shows a webcam snapshot when the printer has a webcam. The answer is never remembered.
+7. **Stop.** A print that this app started has a **Stop** button:
+   - Cancel the job (OctoPrint `POST /api/job` with `cancel`, Moonraker `POST /printer/print/cancel`).
+   - When the cancel is done, raise Z by 200 mm with a relative move. Clamp the move to the printer's maximum Z less the current Z.
+8. **Errors** show on the tile and in the status bar. The network timeout is 10 s.
+
+Milestone: M6 (section 9), after parity (M2) and the preview cache.
 
 ### 6.10 Zip and STEP
 
@@ -218,7 +235,7 @@ The repo owner adds these as **repository secrets** in GitHub settings, never in
 3. **M3, packages.** The release workflow for all five targets. Signed and notarized Mac build.
 4. **M4, print planning.** Print time (6.1), filament (6.2), fits your printer (6.3).
 5. **M5, polish.** Health badge, sort/filter, spin preview, version grouping, overhang heatmap.
-6. **M6, reach.** Send to printer, zip, STEP research.
+6. **M6, reach.** Send to printer (OctoPrint and Mainsail, 6.9), zip, STEP research.
 
 ## 10. Open questions
 
