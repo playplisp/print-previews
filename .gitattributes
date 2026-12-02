@@ -1,0 +1,5 @@
+*.cmd text eol=crlf
+*.cs text
+*.md text
+*.png binary
+*.ico binary
