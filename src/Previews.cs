@@ -1,4 +1,4 @@
-// 3MF Previews: a small Windows browser for .3mf and .stl files.
+// Print Previews: a small Windows browser for .3mf, .stl and .obj files.
 // Shows a large rendered preview of every model in a folder. Click a tile to open it in your slicer.
 // Build: build.cmd (uses the .NET Framework 4.x csc.exe that ships with Windows).
 using System;
@@ -71,6 +71,7 @@ namespace ThreeMfPreviews
         {
             string ext = Path.GetExtension(path).ToLowerInvariant();
             if (ext == ".stl") return LoadStl(path);
+            if (ext == ".obj") return LoadObj(path);
             return Load3mf(path);
         }
 
@@ -114,6 +115,42 @@ namespace ThreeMfPreviews
         }
 
         static float F(string s) { return float.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture); }
+
+        // ---- OBJ: "v x y z" and "f a b c ..." (a may be a, a/t, a//n or a/t/n; negative = from the end). Axes as-is, like slicers do.
+        static Mesh LoadObj(string path)
+        {
+            Mesh m = new Mesh();
+            List<float> v = new List<float>();
+            char[] ws = { ' ', '\t' };
+            foreach (string raw in File.ReadLines(path))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("v "))
+                {
+                    string[] p = line.Split(ws, StringSplitOptions.RemoveEmptyEntries);
+                    if (p.Length >= 4) { v.Add(F(p[1])); v.Add(F(p[2])); v.Add(F(p[3])); }
+                }
+                else if (line.StartsWith("f "))
+                {
+                    string[] p = line.Split(ws, StringSplitOptions.RemoveEmptyEntries);
+                    int count = v.Count / 3;
+                    List<int> idx = new List<int>();
+                    for (int i = 1; i < p.Length; i++)
+                    {
+                        int slash = p[i].IndexOf('/');
+                        int k = int.Parse(slash >= 0 ? p[i].Substring(0, slash) : p[i], CultureInfo.InvariantCulture);
+                        k = k < 0 ? count + k : k - 1;
+                        if (k >= 0 && k < count) idx.Add(k);
+                    }
+                    for (int i = 1; i + 1 < idx.Count; i++)  // fan
+                    {
+                        foreach (int k in new int[] { idx[0], idx[i], idx[i + 1] }) { m.V.Add(v[k * 3]); m.V.Add(v[k * 3 + 1]); m.V.Add(v[k * 3 + 2]); }
+                        m.Part.Add(0);
+                    }
+                }
+            }
+            return m;
+        }
 
         // ---- 3MF
         class Comp { public string File; public string Obj; public double[] T; }
@@ -347,7 +384,9 @@ namespace ThreeMfPreviews
 
         public static Bitmap Render(Mesh m, out string info) { return Render(m, out info, -35, 28); }
 
-        public static Bitmap Render(Mesh m, out string info, double yawDeg, double elDeg)
+        public static Bitmap Render(Mesh m, out string info, double yawDeg, double elDeg) { return Render(m, out info, yawDeg, elDeg, Palette); }
+
+        public static Bitmap Render(Mesh m, out string info, double yawDeg, double elDeg, Color[] pal)
         {
             int n = m.Part.Count;
             float[] V = m.V.ToArray();
@@ -405,7 +444,7 @@ namespace ThreeMfPreviews
                 if (nz < 0) { nx = -nx; ny = -ny; nz = -nz; }
                 double diff = Math.Max(0, nx * lx + ny * ly + nz * lz);
                 double shade = 0.30 + 0.58 * diff + 0.14 * nz;
-                Color pc = Palette[m.Part[t] % Palette.Length];
+                Color pc = pal[m.Part[t] % pal.Length];
                 int cr = Clamp((int)(pc.R * shade)), cg = Clamp((int)(pc.G * shade)), cb = Clamp((int)(pc.B * shade));
                 int argb = (255 << 24) | (cr << 16) | (cg << 8) | cb;
 
@@ -487,9 +526,10 @@ namespace ThreeMfPreviews
             // nearly head-on with a slight turn. A flat object reads better as an icon this way.
             Mesh m = MeshLoader.Load(model);
             if (m.Part.Count == 0) throw new Exception("no mesh in " + model);
+            ColourCalculator(m);
             for (int i = 0; i < m.V.Count; i += 3) { float y = m.V[i + 1], z = m.V[i + 2]; m.V[i + 1] = -z; m.V[i + 2] = y; }
             string info;
-            Bitmap src = Crop(Renderer.Render(m, out info, -22, 10));
+            Bitmap src = Crop(Renderer.Render(m, out info, -22, 10, IconPalette));
             if (pngPath != null) src.Save(pngPath, ImageFormat.Png);
             int[] sizes = { 256, 128, 64, 48, 32, 24, 16 };
             List<byte[]> pngs = new List<byte[]>();
@@ -521,6 +561,64 @@ namespace ThreeMfPreviews
             }
         }
 
+        // p'lisp colours: violet body, dark keys, hot-pink "=" key
+        static readonly Color[] IconPalette = { Color.FromArgb(92, 52, 190), Color.FromArgb(52, 46, 104), Color.FromArgb(255, 79, 216), Color.FromArgb(222, 224, 218) };
+
+        // Lying flat, the face is the most common up-facing height and the keys stand above it.
+        // Part 0 = body, 1 = key, 2 = the bottom-right key ("=").
+        static void ColourCalculator(Mesh m)
+        {
+            int n = m.Part.Count;
+            Dictionary<int, double> area = new Dictionary<int, double>();
+            float zmax = float.MinValue;
+            for (int t = 0; t < n; t++)
+            {
+                int b = t * 9;
+                double ux = m.V[b + 3] - m.V[b], uy = m.V[b + 4] - m.V[b + 1], vx = m.V[b + 6] - m.V[b], vy = m.V[b + 7] - m.V[b + 1];
+                double nz = ux * vy - uy * vx;
+                float cz = (m.V[b + 2] + m.V[b + 5] + m.V[b + 8]) / 3;
+                if (cz > zmax) zmax = cz;
+                if (nz <= 0) continue;
+                int key = (int)Math.Round(cz * 10);
+                double a; area.TryGetValue(key, out a); area[key] = a + nz;
+            }
+            float face = area.OrderByDescending(kv => kv.Value).First().Key / 10f;
+            if (zmax - face < 0.3f) return;  // no keys standing on the face
+            float kx0 = float.MaxValue, kx1 = float.MinValue, ky0 = float.MaxValue;
+            bool[] isKey = new bool[n];
+            for (int t = 0; t < n; t++)
+            {
+                int b = t * 9;
+                if (Math.Min(m.V[b + 2], Math.Min(m.V[b + 5], m.V[b + 8])) < face + 0.05f) continue;
+                isKey[t] = true;
+                for (int k = 0; k < 3; k++) { float x = m.V[b + k * 3], y = m.V[b + k * 3 + 1]; kx0 = Math.Min(kx0, x); kx1 = Math.Max(kx1, x); ky0 = Math.Min(ky0, y); }
+            }
+            float col = (kx1 - kx0) / 5;  // five key columns
+            for (int t = 0; t < n; t++)
+            {
+                if (!isKey[t]) { m.Part[t] = 0; continue; }
+                int b = t * 9;
+                float cx = (m.V[b] + m.V[b + 3] + m.V[b + 6]) / 3, cy = (m.V[b + 1] + m.V[b + 4] + m.V[b + 7]) / 3;
+                m.Part[t] = (byte)(cx > kx1 - col * 0.9f && cy < ky0 + col * 0.85f ? 2 : 1);
+            }
+            // paint a screen above the keys: a dark bezel and a pale panel, just proud of the face
+            float ky1 = float.MinValue, ymax = float.MinValue;
+            for (int t = 0; t < n; t++)
+                for (int k = 0; k < 3; k++) { float y = m.V[t * 9 + k * 3 + 1]; ymax = Math.Max(ymax, y); if (isKey[t]) ky1 = Math.Max(ky1, y); }
+            float top = ymax - col * 0.35f, bottom = ky1 + col * 0.35f;
+            if (top - bottom < col) return;
+            Quad(m, kx0, bottom, kx1, top, face + 0.05f, 1);
+            float bez = col * 0.12f;
+            Quad(m, kx0 + bez, bottom + bez, kx1 - bez, top - bez, face + 0.1f, 3);
+        }
+
+        static void Quad(Mesh m, float x0, float y0, float x1, float y1, float z, byte part)
+        {
+            float[] q = { x0, y0, z, x1, y0, z, x1, y1, z, x0, y0, z, x1, y1, z, x0, y1, z };
+            m.V.AddRange(q);
+            m.Part.Add(part); m.Part.Add(part);
+        }
+
         // crop to the drawn pixels, square, with a small margin
         static Bitmap Crop(Bitmap b)
         {
@@ -543,7 +641,7 @@ namespace ThreeMfPreviews
 
     static class Cache
     {
-        public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "3mf-previews", "cache");
+        public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "print-previews", "cache");
 
         static string Key(string path)
         {
@@ -699,12 +797,12 @@ namespace ThreeMfPreviews
 
     class MainForm : Form
     {
-        readonly string settingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "3mf-previews", "settings.txt");
+        readonly string settingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "print-previews", "settings.txt");
         readonly string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
         readonly string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         TextBox address, search;
         Button up, browse, places, slicerButton;
-        public const string AppName = "3MF Previews";
+        public const string AppName = "Print Previews";
         ComboBox sort;
         TrackBar sizeBar;
         CheckBox subfolders;
@@ -863,7 +961,7 @@ namespace ThreeMfPreviews
         {
             ContextMenuStrip m = new ContextMenuStrip();
             string cur = Slicer();
-            ToolStripMenuItem now = new ToolStripMenuItem("Opens in: " + (cur ?? "the app Windows uses for .3mf")) { Enabled = false };
+            ToolStripMenuItem now = new ToolStripMenuItem("Opens in: " + (cur ?? "the app Windows uses for each file type")) { Enabled = false };
             m.Items.Add(now);
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add("Choose slicer…", null, delegate
@@ -877,7 +975,7 @@ namespace ThreeMfPreviews
                 }
             });
             m.Items.Add("Auto-detect PrusaSlicer", null, delegate { slicerPath = null; SaveSettings(); UpdateStatus(); });
-            m.Items.Add("Use the app Windows opens .3mf with", null, delegate { slicerPath = "shell"; SaveSettings(); UpdateStatus(); });
+            m.Items.Add("Use the app Windows opens each file type with", null, delegate { slicerPath = "shell"; SaveSettings(); UpdateStatus(); });
             m.Show(slicerButton, new Point(0, slicerButton.Height));
         }
 
@@ -916,7 +1014,7 @@ namespace ThreeMfPreviews
             using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
                 d.SelectedPath = folder ?? "";
-                d.Description = "Pick a folder of .3mf files";
+                d.Description = "Pick a folder of 3D print files";
                 if (d.ShowDialog(this) == DialogResult.OK) Navigate(d.SelectedPath);
             }
         }
@@ -942,7 +1040,7 @@ namespace ThreeMfPreviews
         static bool IsModel(string p)
         {
             string e = Path.GetExtension(p).ToLowerInvariant();
-            return e == ".3mf" || e == ".stl";
+            return e == ".3mf" || e == ".stl" || e == ".obj";
         }
 
         // ---- folder watcher: new, deleted, renamed or re-saved files update the view on their own
@@ -1023,7 +1121,8 @@ namespace ThreeMfPreviews
                         string rel = Path.GetDirectoryName(p).Substring(f.TrimEnd('\\').Length).Trim('\\');
                         if (rel.Length > 0) title = rel + "\\" + title;
                     }
-                    if (Path.GetExtension(p).ToLowerInvariant() == ".stl") title += " (stl)";
+                    string ext = Path.GetExtension(p).ToLowerInvariant();
+                    if (ext != ".3mf") title += " (" + ext.Substring(1) + ")";
                     models.Add(new Tile { FullPath = p, Title = title, Modified = m, Length = SafeLength(p), DateText = m.ToString("d MMM yyyy"), Dpi = dpi });
                 }
             }
