@@ -1,25 +1,40 @@
-//! P'lisp Model Previews v0.2 — tracer: a GPUI window that follows the OS light/dark
-//! setting, shows a grid of rendered previews for one folder, and opens a model in the
-//! slicer on click. The plan is docs/DESIGN.md.
+//! P'lisp Model Previews v0.2: a GPUI window that follows the OS light/dark setting and
+//! shows a self-sizing grid of rendered previews for one folder, with the folder
+//! operations of v0.1 (folder tiles, Up, Places, address bar, Browse, drag and drop,
+//! subfolders, sort, filter, refresh, watcher, slicer choice, right-click menu).
+//! The plan is docs/DESIGN.md.
 
 mod grid;
+mod input;
+mod scan;
+mod settings;
 mod slicer;
 mod theme;
+mod watch;
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, linear_color_stop, linear_gradient, prelude::*, px, size, App, Application, Bounds, ClickEvent,
-    Context, FontWeight, ObjectFit, RenderImage, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowOptions,
+    actions, anchored, deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, size, App,
+    Application, Bounds, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
+    Hsla, KeyBinding, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage,
+    ScrollHandle, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
+use input::{InputEvent, TextInput};
+use scan::Key;
+use settings::{Settings, Slicer, Sort};
 use smallvec::SmallVec;
 use theme::{Mode, Theme};
 
 const APP_NAME: &str = "P'lisp Model Previews";
+/// A second click on the same model within this time does not open it again.
+const DOUBLE_OPEN_GUARD: Duration = Duration::from_secs(3);
+
+actions!(previews, [GoUp, Refresh, FocusFilter, FocusAddress, CloseMenu]);
 
 /// The GPU renderer, made once on first use. None when there is no usable GPU.
 static GPU: std::sync::OnceLock<Option<pp_gpu::GpuRenderer>> = std::sync::OnceLock::new();
@@ -35,73 +50,301 @@ fn gpu() -> Option<&'static pp_gpu::GpuRenderer> {
 }
 
 struct Tile {
-    path: PathBuf,
-    name: SharedString,
+    key: Key,
+    title: SharedString,
+    date: SharedString,
     info: SharedString,
     image: Option<Arc<RenderImage>>,
     failed: bool,
 }
 
+impl Tile {
+    fn new(m: scan::Model) -> Self {
+        let date = m
+            .key
+            .modified
+            .map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%-d %b %Y").to_string())
+            .unwrap_or_default();
+        Tile { key: m.key, title: m.title.into(), date: date.into(), info: "".into(), image: None, failed: false }
+    }
+}
+
+#[derive(Clone)]
+enum MenuKind {
+    Places,
+    Slicer,
+    Tile(PathBuf),
+}
+
+struct Menu {
+    kind: MenuKind,
+    at: Point<Pixels>,
+}
+
+#[derive(Clone)]
+enum MenuAct {
+    Go(PathBuf),
+    Open(PathBuf),
+    Reveal(PathBuf),
+    CopyPath(PathBuf),
+    RenderAgain(PathBuf),
+    ChooseSlicer,
+    SetSlicer(Slicer),
+}
+
+enum MenuItem {
+    Label(String),
+    Separator,
+    Act { label: String, checked: bool, act: MenuAct },
+}
+
 struct Previews {
+    focus: FocusHandle,
+    settings: Settings,
     folder: PathBuf,
+    folders: Vec<PathBuf>,
     tiles: Vec<Tile>,
-    easy_read: bool,
     status: SharedString,
+    address: Entity<TextInput>,
+    filter: Entity<TextInput>,
+    menu: Option<Menu>,
+    scroll: ScrollHandle,
+    watch: Option<watch::FolderWatch>,
+    /// Bumped on every navigation; renders started for an older folder are dropped.
+    generation: u64,
+    /// Only the newest scan is applied.
+    scan_seq: u64,
+    queue: VecDeque<(u64, Key)>,
+    queued: HashSet<Key>,
+    workers: usize,
+    slicer_name: String,
+    last_open: Option<(PathBuf, Instant)>,
+    window_title: String,
 }
 
 impl Previews {
-    fn new(folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&folder)
-            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && pp_mesh::is_model(p)).collect())
-            .unwrap_or_default();
-        paths.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-        let tiles = paths
-            .iter()
-            .map(|p| Tile {
-                name: display_name(p).into(),
-                path: p.clone(),
-                info: "".into(),
-                image: None,
-                failed: false,
-            })
-            .collect();
-        let mut this = Previews { folder, tiles, easy_read: false, status: "".into() };
-        this.start_renders(cx);
+        let settings = Settings::load();
+        let folder = start
+            .or_else(|| settings.folder.clone().filter(|f| f.is_dir()))
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let address = cx.new(|cx| TextInput::new("Type or paste a folder path, then press Enter", cx));
+        let filter = cx.new(|cx| TextInput::new("Filter by name (Ctrl+F)", cx));
+        cx.subscribe_in(&address, window, |this, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Submit => {
+                let p = scan::parse_address(input.read(cx).text());
+                this.navigate(p, cx);
+                window.focus(&this.focus);
+            }
+            InputEvent::Cancel => {
+                let f = this.folder.display().to_string();
+                input.update(cx, |i, cx| i.set_text(f, cx));
+                window.focus(&this.focus);
+            }
+            InputEvent::Changed => {}
+        })
+        .detach();
+        cx.subscribe_in(&filter, window, |this, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Changed => cx.notify(),
+            InputEvent::Cancel => {
+                input.update(cx, |i, cx| i.set_text("", cx));
+                window.focus(&this.focus);
+                cx.notify();
+            }
+            InputEvent::Submit => window.focus(&this.focus),
+        })
+        .detach();
+
+        // Poll the watcher's debounce on the UI thread.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            let alive = this.update(cx, |v, cx| {
+                if v.watch.as_ref().is_some_and(|w| w.take_due()) && v.folder.is_dir() {
+                    v.reload(cx);
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        let slicer_name = slicer::name(&settings.slicer);
+        let mut this = Previews {
+            focus: cx.focus_handle(),
+            settings,
+            folder: folder.clone(),
+            folders: Vec::new(),
+            tiles: Vec::new(),
+            status: "".into(),
+            address,
+            filter,
+            menu: None,
+            scroll: ScrollHandle::new(),
+            watch: None,
+            generation: 0,
+            scan_seq: 0,
+            queue: VecDeque::new(),
+            queued: HashSet::new(),
+            workers: 0,
+            slicer_name,
+            last_open: None,
+            window_title: String::new(),
+        };
+        this.navigate(folder, cx);
+        this.screenshot_setup(cx);
         this
     }
 
-    /// Render every tile on a few background workers, in display order.
-    fn start_renders(&mut self, cx: &mut Context<Self>) {
-        let queue: Arc<Mutex<VecDeque<(usize, PathBuf)>>> =
-            Arc::new(Mutex::new(self.tiles.iter().enumerate().map(|(i, t)| (i, t.path.clone())).collect()));
-        let workers = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(2, 6)).unwrap_or(2);
-        for _ in 0..workers {
-            let queue = queue.clone();
+    /// `PP_SHOT` puts the window in a known state for docs screenshots and manual checks:
+    /// `places`, `slicer`, `tile`, `sub`, `newest` or `filter=<text>`, comma-separated.
+    fn screenshot_setup(&mut self, cx: &mut Context<Self>) {
+        let Ok(spec) = std::env::var("PP_SHOT") else { return };
+        for part in spec.split(',') {
+            match part.trim() {
+                "places" => self.menu = Some(Menu { kind: MenuKind::Places, at: point(px(330.), px(80.)) }),
+                "slicer" => self.menu = Some(Menu { kind: MenuKind::Slicer, at: point(px(1000.), px(122.)) }),
+                "tile" => {
+                    let listing = scan::scan(&self.folder, self.settings.subfolders, self.settings.sort);
+                    if let Some(m) = listing.models.first() {
+                        self.menu = Some(Menu { kind: MenuKind::Tile(m.key.path.clone()), at: point(px(200.), px(400.)) });
+                    }
+                }
+                "sub" => {
+                    self.settings.subfolders = true;
+                    self.rewatch();
+                    self.reload(cx);
+                }
+                "newest" => {
+                    self.settings.sort = Sort::Newest;
+                    self.reload(cx);
+                }
+                p => {
+                    if let Some(q) = p.strip_prefix("filter=") {
+                        let q = q.to_string();
+                        self.filter.update(cx, |i, cx| i.set_text(q, cx));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- navigation
+
+    fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if path.as_os_str().is_empty() || !path.is_dir() {
+            self.status = format!("There is no folder at {}", path.display()).into();
+            cx.notify();
+            return;
+        }
+        self.folder = path;
+        self.settings.remember(&self.folder);
+        self.settings.folder = Some(self.folder.clone());
+        self.settings.save();
+        let shown = self.folder.display().to_string();
+        self.address.update(cx, |i, cx| i.set_text(shown, cx));
+        self.filter.update(cx, |i, cx| i.set_text("", cx));
+        self.menu = None;
+        self.status = "".into();
+        self.generation += 1;
+        self.queue.clear();
+        self.queued.clear();
+        self.tiles.clear();
+        self.folders.clear();
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.rewatch();
+        self.reload(cx);
+    }
+
+    fn go_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(parent) = self.folder.parent().map(Path::to_path_buf) {
+            self.navigate(parent, cx);
+        }
+    }
+
+    fn rewatch(&mut self) {
+        self.watch = None; // drop the old watcher first
+        self.watch = watch::FolderWatch::new(&self.folder, self.settings.subfolders);
+    }
+
+    /// List the folder again on a background thread. Tiles whose file is unchanged keep
+    /// their preview; new and changed files are queued for rendering.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.scan_seq += 1;
+        let seq = self.scan_seq;
+        let (folder, sub, sort) = (self.folder.clone(), self.settings.subfolders, self.settings.sort);
+        cx.spawn(async move |this, cx| {
+            let listing = cx.background_executor().spawn(async move { scan::scan(&folder, sub, sort) }).await;
+            this.update(cx, |v, cx| {
+                if v.scan_seq == seq {
+                    v.apply(listing, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn apply(&mut self, listing: scan::Listing, cx: &mut Context<Self>) {
+        let mut old: HashMap<Key, Tile> = self.tiles.drain(..).map(|t| (t.key.clone(), t)).collect();
+        self.folders = listing.folders;
+        self.tiles = listing
+            .models
+            .into_iter()
+            .map(|m| match old.remove(&m.key) {
+                Some(mut t) => {
+                    t.title = m.title.into(); // the subfolder setting changes titles
+                    t
+                }
+                None => Tile::new(m),
+            })
+            .collect();
+        if let Some(e) = listing.error {
+            self.status = e.into();
+        }
+        let present: HashSet<&Key> = self.tiles.iter().map(|t| &t.key).collect();
+        self.queue.retain(|(_, k)| present.contains(k));
+        let generation = self.generation;
+        for t in &self.tiles {
+            if t.image.is_none() && !t.failed && self.queued.insert(t.key.clone()) {
+                self.queue.push_back((generation, t.key.clone()));
+            }
+        }
+        self.spawn_workers(cx);
+        cx.notify();
+    }
+
+    // ---- rendering previews
+
+    fn spawn_workers(&mut self, cx: &mut Context<Self>) {
+        let max = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(2, 6)).unwrap_or(2);
+        while self.workers < max && self.workers < self.queue.len() {
+            self.workers += 1;
             cx.spawn(async move |this, cx| loop {
-                let Some((i, path)) = queue.lock().unwrap().pop_front() else { break };
+                // Pop and retire in one update, so an enqueue never sees a worker that is leaving.
+                let job = this
+                    .update(cx, |v, _| {
+                        let job = v.queue.pop_front();
+                        if job.is_none() {
+                            v.workers -= 1;
+                        }
+                        job
+                    })
+                    .ok()
+                    .flatten();
+                let Some((generation, key)) = job else { break };
+                let path = key.path.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
                         std::panic::catch_unwind(|| render_file(&path)).unwrap_or_else(|_| Err("could not read".into()))
                     })
                     .await;
-                let alive = this.update(cx, |view, cx| {
-                    if let Some(tile) = view.tiles.get_mut(i) {
-                        match result {
-                            Ok((image, info)) => {
-                                tile.image = Some(image);
-                                tile.info = info.into();
-                            }
-                            Err(e) => {
-                                tile.failed = true;
-                                tile.info = e.into();
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-                if alive.is_err() {
+                if this.update(cx, |v, cx| v.finish(generation, &key, result, cx)).is_err() {
                     break;
                 }
             })
@@ -109,24 +352,197 @@ impl Previews {
         }
     }
 
-    fn open(&mut self, i: usize, cx: &mut Context<Self>) {
-        let Some(tile) = self.tiles.get(i) else { return };
-        self.status = match slicer::open(&tile.path) {
-            Ok(name) => format!("Opening {} in {name}…", tile.name).into(),
-            Err(_) => {
-                cx.open_with_system(&tile.path);
-                format!("Opening {}…", tile.name).into()
+    fn finish(
+        &mut self,
+        generation: u64,
+        key: &Key,
+        result: Result<(Arc<RenderImage>, String), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation {
+            return;
+        }
+        self.queued.remove(key);
+        if let Some(tile) = self.tiles.iter_mut().find(|t| &t.key == key) {
+            match result {
+                Ok((image, info)) => {
+                    tile.image = Some(image);
+                    tile.info = info.into();
+                }
+                Err(e) => {
+                    tile.failed = true;
+                    tile.info = e.into();
+                }
             }
-        };
+            cx.notify();
+        }
+    }
+
+    fn render_again(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        if let Some(t) = self.tiles.iter_mut().find(|t| t.key.path == path) {
+            if self.queued.insert(t.key.clone()) {
+                t.image = None;
+                t.failed = false;
+                t.info = "".into();
+                self.queue.push_front((generation, t.key.clone()));
+            }
+        }
+        self.spawn_workers(cx);
+        cx.notify();
+    }
+
+    // ---- opening
+
+    fn open(&mut self, path: PathBuf, force: bool, cx: &mut Context<Self>) {
+        if !force && matches!(&self.last_open, Some((p, at)) if *p == path && at.elapsed() < DOUBLE_OPEN_GUARD) {
+            return;
+        }
+        self.last_open = Some((path.clone(), Instant::now()));
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.status = match slicer::open(&self.settings.slicer, &path) {
+            Ok(Some(program)) => format!("Opening {name} in {program}…"),
+            Ok(None) => {
+                cx.open_with_system(&path);
+                format!("Opening {name}…")
+            }
+            Err(e) => format!("Could not start the slicer: {e}"),
+        }
+        .into();
+        cx.notify();
+    }
+
+    fn set_slicer(&mut self, choice: Slicer, cx: &mut Context<Self>) {
+        self.settings.slicer = choice;
+        self.slicer_name = slicer::name(&self.settings.slicer);
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn browse(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.into_iter().next() {
+                    this.update(cx, |v, cx| v.navigate(p, cx)).ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn choose_slicer(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: cfg!(target_os = "macos"), // a macOS app is a folder
+            multiple: false,
+            prompt: Some("Use this slicer".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.into_iter().next() {
+                    this.update(cx, |v, cx| v.set_slicer(Slicer::Program(p), cx)).ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn run(&mut self, act: MenuAct, cx: &mut Context<Self>) {
+        self.menu = None;
+        match act {
+            MenuAct::Go(p) => self.navigate(p, cx),
+            MenuAct::Open(p) => self.open(p, true, cx),
+            MenuAct::Reveal(p) => cx.reveal_path(&p),
+            MenuAct::CopyPath(p) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()));
+                self.status = "Path copied.".into();
+            }
+            MenuAct::RenderAgain(p) => self.render_again(&p, cx),
+            MenuAct::ChooseSlicer => self.choose_slicer(cx),
+            MenuAct::SetSlicer(s) => self.set_slicer(s, cx),
+        }
+        cx.notify();
+    }
+
+    fn menu_items(&self, kind: &MenuKind) -> Vec<MenuItem> {
+        let act = |label: String, act: MenuAct| MenuItem::Act { label, checked: false, act };
+        match kind {
+            MenuKind::Places => {
+                let mut items: Vec<MenuItem> = self
+                    .settings
+                    .recent
+                    .iter()
+                    .filter(|r| r.is_dir())
+                    .map(|r| act(r.display().to_string(), MenuAct::Go(r.clone())))
+                    .collect();
+                if !items.is_empty() {
+                    items.push(MenuItem::Separator);
+                }
+                let home = dirs::home_dir();
+                let places = [
+                    ("Downloads", dirs::download_dir()),
+                    ("Desktop", dirs::desktop_dir()),
+                    ("Documents", dirs::document_dir()),
+                    ("OneDrive", home.map(|h| h.join("OneDrive"))),
+                ];
+                for (label, dir) in places {
+                    if let Some(d) = dir.filter(|d| d.is_dir()) {
+                        items.push(act(label.into(), MenuAct::Go(d)));
+                    }
+                }
+                items
+            }
+            MenuKind::Slicer => {
+                let s = &self.settings.slicer;
+                vec![
+                    MenuItem::Label(format!("Opens in: {}", self.slicer_name)),
+                    MenuItem::Separator,
+                    MenuItem::Act {
+                        label: "Choose slicer…".into(),
+                        checked: matches!(s, Slicer::Program(_)),
+                        act: MenuAct::ChooseSlicer,
+                    },
+                    MenuItem::Act {
+                        label: "Auto-detect PrusaSlicer".into(),
+                        checked: *s == Slicer::Auto,
+                        act: MenuAct::SetSlicer(Slicer::Auto),
+                    },
+                    MenuItem::Act {
+                        label: format!("Use {}", slicer::system_app_label()),
+                        checked: *s == Slicer::System,
+                        act: MenuAct::SetSlicer(Slicer::System),
+                    },
+                ]
+            }
+            MenuKind::Tile(p) => vec![
+                act(format!("Open in {}", self.slicer_name), MenuAct::Open(p.clone())),
+                act(reveal_label().into(), MenuAct::Reveal(p.clone())),
+                act("Copy path".into(), MenuAct::CopyPath(p.clone())),
+                MenuItem::Separator,
+                act("Render again".into(), MenuAct::RenderAgain(p.clone())),
+            ],
+        }
+    }
+
+    fn open_menu(&mut self, kind: MenuKind, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu = Some(Menu { kind, at });
         cx.notify();
     }
 }
 
-fn display_name(p: &Path) -> String {
-    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    match p.extension().map(|e| e.to_string_lossy().to_lowercase()) {
-        Some(e) if e != "3mf" => format!("{stem} ({e})"),
-        _ => stem,
+fn reveal_label() -> &'static str {
+    if cfg!(windows) {
+        "Show in Explorer"
+    } else if cfg!(target_os = "macos") {
+        "Show in Finder"
+    } else {
+        "Show in folder"
     }
 }
 
@@ -154,114 +570,280 @@ fn render_file(path: &Path) -> Result<(Arc<RenderImage>, String), String> {
     Ok((Arc::new(RenderImage::new(frames)), pp_render::info(&mesh)))
 }
 
+/// A toolbar button.
+fn button(id: &'static str, label: impl Into<SharedString>, on: bool, t: &Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px_3()
+        .py_1()
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(if on { t.hot } else { t.line_strong })
+        .text_color(if on { t.hot } else { t.text })
+        .cursor_pointer()
+        .hover(|s| s.bg(t.surface_2))
+        .whitespace_nowrap()
+        .child(label.into())
+}
+
+/// The box a text input sits in.
+fn field(input: &Entity<TextInput>, t: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(t.text_size * 2.0))
+        .px_2()
+        .rounded(px(t.radius))
+        .border_1()
+        .border_color(t.line_strong)
+        .bg(t.bg)
+        .text_color(t.text)
+        .overflow_hidden()
+        .child(input.clone())
+}
+
 impl Render for Previews {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Theme::new(Mode::from_appearance(window.appearance()), self.easy_read);
+        let easy = self.settings.easy_read;
+        let t = Theme::new(Mode::from_appearance(window.appearance()), easy);
+
+        let name = self.folder.file_name().map(|n| n.to_string_lossy().into_owned());
+        let title = format!("{APP_NAME} — {}", name.unwrap_or_else(|| self.folder.display().to_string()));
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+        let selection: Hsla = t.accent.opacity(0.35);
+        for input in [&self.address, &self.filter] {
+            if input.read(cx).selection != selection {
+                input.update(cx, |i, _| i.selection = selection);
+            }
+        }
+
+        let query = self.filter.read(cx).text().to_string();
         let done = self.tiles.iter().filter(|t| t.image.is_some() || t.failed).count();
         let total = self.tiles.len();
 
-        let header = div()
+        // ---- toolbar
+        let row1 = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(t.line)
-            .bg(t.surface)
+            .gap_2()
             .child(
                 div()
+                    .flex_none()
+                    .mr_2()
                     .font_family(t.font_display)
                     .text_size(px(t.text_size * 1.6))
                     .text_color(t.accent)
                     .child(APP_NAME),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .font_family(t.font_lcd)
-                    .text_size(px(t.text_size * (if self.easy_read { 1.0 } else { 1.4 })))
-                    .text_color(t.text_muted)
-                    .overflow_hidden()
-                    .child(self.folder.display().to_string()),
-            )
-            .child(
-                div()
-                    .id("easy-read")
-                    .px_3()
-                    .py_1()
-                    .rounded(px(t.radius))
-                    .border_1()
-                    .border_color(if self.easy_read { t.hot } else { t.line_strong })
-                    .text_color(if self.easy_read { t.hot } else { t.text })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.surface_2))
-                    .child("Easy Read")
-                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                        view.easy_read = !view.easy_read;
-                        cx.notify();
-                    })),
-            );
+            .child(button("up", "Up", false, &t).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.go_up(cx))))
+            .child(button("places", "Places ▾", false, &t).on_click(cx.listener(|v, e: &ClickEvent, _, cx| {
+                v.open_menu(MenuKind::Places, e.position(), cx)
+            })))
+            .child(field(&self.address, &t).flex_1().font_family(t.font_ui))
+            .child(button("browse", "Browse…", false, &t).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.browse(cx))));
 
-        // Content width: the window less the grid's padding (16 px each side) and a scrollbar.
+        let sort_label = match self.settings.sort {
+            Sort::Name => "Sort: Name",
+            Sort::Newest => "Sort: Newest first",
+        };
+        let row2 = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(field(&self.filter, &t).w(px(t.text_size * 18.0)))
+            .child(button("sort", sort_label, false, &t).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                v.settings.sort = if v.settings.sort == Sort::Name { Sort::Newest } else { Sort::Name };
+                v.settings.save();
+                v.reload(cx);
+            })))
+            .child(
+                button(
+                    "subfolders",
+                    if self.settings.subfolders { "☑ Include subfolders" } else { "☐ Include subfolders" },
+                    self.settings.subfolders,
+                    &t,
+                )
+                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                    v.settings.subfolders = !v.settings.subfolders;
+                    v.settings.save();
+                    v.rewatch();
+                    v.reload(cx);
+                })),
+            )
+            .child(div().flex_1())
+            .child(
+                button("slicer", format!("Opens in: {} ▾", self.slicer_name), false, &t)
+                    .max_w(px(t.text_size * 26.0))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .on_click(cx.listener(|v, e: &ClickEvent, _, cx| v.open_menu(MenuKind::Slicer, e.position(), cx))),
+            )
+            .child(button("easy-read", "Easy Read", easy, &t).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                v.settings.easy_read = !v.settings.easy_read;
+                v.settings.save();
+                cx.notify();
+            })));
+
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(t.line)
+            .bg(t.surface)
+            .child(row1)
+            .child(row2);
+
+        // ---- grid. Content width: the window less the grid's padding (16 px each side) and a scrollbar.
         let (_, tile_w) = grid::layout(f32::from(window.viewport_size().width) - 32.0 - 12.0);
         let well_w = (tile_w - 16.0).max(0.0);
-        let tiles = self.tiles.iter().enumerate().map(|(i, tile)| {
-            let well = div()
-                .size(px(well_w))
-                .rounded(px(t.radius))
-                .bg(linear_gradient(180.0, linear_color_stop(t.well_top, 0.0), linear_color_stop(t.well_bottom, 1.0)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .overflow_hidden();
-            let well = match &tile.image {
-                Some(image) => well.child(img(image.clone()).size(px(well_w)).object_fit(ObjectFit::Contain)),
-                None => well.text_color(t.text_muted).child(if tile.failed { "No preview" } else { "Rendering…" }),
+
+        let folder_tiles: Vec<_> = self
+            .folders
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                let name = f.file_name()?.to_string_lossy().into_owned();
+                if !scan::matches(&name, &query) {
+                    return None;
+                }
+                let target = f.clone();
+                Some(
+                    div()
+                        .id(("folder", i))
+                        .w(px(tile_w))
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .rounded(px(t.radius + 2.0))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.line)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(t.accent))
+                        .child(folder_icon(&t))
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::BOLD)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(name),
+                        )
+                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.navigate(target.clone(), cx))),
+                )
+            })
+            .collect();
+
+        let mut shown = 0;
+        let model_tiles: Vec<_> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, tile)| scan::matches(&tile.title, &query))
+            .map(|(i, tile)| {
+                shown += 1;
+                let well = div()
+                    .size(px(well_w))
+                    .rounded(px(t.radius))
+                    .bg(linear_gradient(180.0, linear_color_stop(t.well_top, 0.0), linear_color_stop(t.well_bottom, 1.0)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden();
+                let well = match &tile.image {
+                    Some(image) => well.child(img(image.clone()).size(px(well_w)).object_fit(ObjectFit::Contain)),
+                    None => well.text_color(t.text_muted).child(if tile.failed { "No preview" } else { "Rendering…" }),
+                };
+                let meta = if tile.info.is_empty() {
+                    tile.date.to_string()
+                } else if tile.date.is_empty() {
+                    tile.info.to_string()
+                } else {
+                    format!("{} · {}", tile.date, tile.info)
+                };
+                let open_path = tile.key.path.clone();
+                let menu_path = tile.key.path.clone();
+                div()
+                    .id(("tile", i))
+                    .w(px(tile_w))
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .rounded(px(t.radius + 2.0))
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.line)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.accent))
+                    .child(well)
+                    .child(
+                        div()
+                            .pt_1()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(tile.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(t.text_size * 0.86))
+                            .text_color(t.text_muted)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(meta),
+                    )
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.open(open_path.clone(), false, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                            v.open_menu(MenuKind::Tile(menu_path.clone()), e.position, cx)
+                        }),
+                    )
+            })
+            .collect();
+
+        let empty = folder_tiles.is_empty() && model_tiles.is_empty();
+        let mut content = div().flex().flex_col().gap(px(grid::GAP));
+        if !folder_tiles.is_empty() {
+            content = content.child(div().flex().flex_row().flex_wrap().gap(px(grid::GAP)).children(folder_tiles));
+        }
+        if !model_tiles.is_empty() {
+            content = content.child(div().flex().flex_row().flex_wrap().gap(px(grid::GAP)).children(model_tiles));
+        }
+        if empty {
+            let msg = if query.trim().is_empty() {
+                "No 3MF, STL or OBJ files here. Drop a folder on this window, or pick one from Places."
+            } else {
+                "Nothing here matches the filter."
             };
-            div()
-                .id(("tile", i))
-                .w(px(tile_w))
-                .p_2()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .rounded(px(t.radius + 2.0))
-                .bg(t.surface)
-                .border_1()
-                .border_color(t.line)
-                .cursor_pointer()
-                .hover(|s| s.border_color(t.accent))
-                .child(well)
-                .child(
-                    div()
-                        .pt_1()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(t.text)
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(tile.name.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(t.text_size * 0.86))
-                        .text_color(t.text_muted)
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(tile.info.clone()),
-                )
-                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.open(i, cx)))
-        });
+            content = content.child(div().p_4().text_color(t.text_muted).child(msg));
+        }
 
         let grid = div()
             .id("grid")
             .flex_1()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p_4()
-            .child(div().flex().flex_row().flex_wrap().gap(px(grid::GAP)).children(tiles));
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, window, _| window.focus(&v.focus)))
+            .child(content);
 
         let status = if self.status.is_empty() {
             let engine = match GPU.get() {
@@ -269,12 +851,45 @@ impl Render for Previews {
                 Some(None) => " on the CPU".to_string(),
                 None => String::new(),
             };
-            format!("{total} models · {done} rendered{engine} · click a model to open it")
+            let models = if shown == total { format!("{total} models") } else { format!("{shown} of {total} models") };
+            let folders = match self.folders.len() {
+                0 => String::new(),
+                1 => "1 folder · ".into(),
+                n => format!("{n} folders · "),
+            };
+            format!("{folders}{models} · {done} rendered{engine} · click a model to open it")
         } else {
             self.status.to_string()
         };
 
-        div()
+        let accent = t.accent;
+        let mut root = div()
+            .key_context("Previews")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|v, _: &GoUp, _, cx| v.go_up(cx)))
+            .on_action(cx.listener(|v, _: &Refresh, _, cx| v.reload(cx)))
+            .on_action(cx.listener(|v, _: &FocusFilter, window, cx| {
+                let h = v.filter.read(cx).focus_handle(cx);
+                window.focus(&h);
+            }))
+            .on_action(cx.listener(|v, _: &FocusAddress, window, cx| {
+                let h = v.address.read(cx).focus_handle(cx);
+                window.focus(&h);
+            }))
+            .on_action(cx.listener(|v, _: &CloseMenu, _, cx| {
+                v.menu = None;
+                cx.notify();
+            }))
+            .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+                if let Some(p) = paths.paths().first() {
+                    let dir = if p.is_dir() { Some(p.clone()) } else { p.parent().map(Path::to_path_buf) };
+                    if let Some(d) = dir {
+                        v.navigate(d, cx);
+                    }
+                }
+            }))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(accent))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -292,34 +907,118 @@ impl Render for Previews {
                     .border_color(t.line)
                     .bg(t.surface)
                     .text_color(t.text_muted)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .child(status),
-            )
+            );
+
+        if let Some(menu) = &self.menu {
+            // A see-through layer catches the click that closes the menu.
+            root = root.child(
+                div()
+                    .id("menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                        v.menu = None;
+                        cx.notify();
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                        v.menu = None;
+                        cx.notify();
+                    })),
+            );
+            let items = self.menu_items(&menu.kind).into_iter().enumerate().map(|(i, item)| match item {
+                MenuItem::Label(s) => div().px_3().py_1().text_color(t.text_muted).child(s).into_any_element(),
+                MenuItem::Separator => div().my_1().h(px(1.)).bg(t.line).into_any_element(),
+                MenuItem::Act { label, checked, act } => div()
+                    .id(("menu-item", i))
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.surface_2))
+                    .child(div().w(px(t.text_size)).text_color(t.accent).child(if checked { "✓" } else { "" }))
+                    .child(label)
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.run(act.clone(), cx)))
+                    .into_any_element(),
+            });
+            root = root.child(
+                deferred(
+                    anchored().position(menu.at).snap_to_window().child(
+                        div()
+                            .id("menu")
+                            .occlude()
+                            .min_w(px(240.))
+                            .max_w(px(640.))
+                            .py_1()
+                            .bg(t.surface)
+                            .border_1()
+                            .border_color(t.line_strong)
+                            .rounded(px(t.radius))
+                            .shadow_lg()
+                            .children(items),
+                    ),
+                )
+                .with_priority(1),
+            );
+        }
+        root
     }
 }
 
+/// Small folder glyph drawn with two boxes, so it needs no icon font.
+fn folder_icon(t: &Theme) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .child(div().w(px(9.)).h(px(4.)).rounded_t(px(2.)).bg(t.accent))
+        .child(div().w(px(22.)).h(px(15.)).rounded(px(2.)).rounded_tl(px(0.)).bg(t.accent))
+}
+
 fn main() {
-    let folder = std::env::args()
+    let start = std::env::args()
         .nth(1)
         .map(PathBuf::from)
+        .map(|p| if p.is_file() { p.parent().map(Path::to_path_buf).unwrap_or(p) } else { p })
         .filter(|p| p.is_dir())
-        .map(|p| std::path::absolute(&p).unwrap_or(p))
-        .or_else(dirs::download_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .map(|p| std::path::absolute(&p).unwrap_or(p));
 
     Application::new().run(move |cx: &mut App| {
         cx.text_system()
             .add_fonts(theme::FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())
             .expect("bundled fonts load");
+        input::bind_keys(cx);
+        let c = Some("Previews");
+        cx.bind_keys([
+            KeyBinding::new("backspace", GoUp, c),
+            KeyBinding::new("alt-up", GoUp, c),
+            KeyBinding::new("f5", Refresh, c),
+            KeyBinding::new("secondary-f", FocusFilter, c),
+            KeyBinding::new("secondary-l", FocusAddress, c),
+            KeyBinding::new("escape", CloseMenu, c),
+        ]);
         let bounds = Bounds::centered(None, size(px(1320.), px(880.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some(APP_NAME.into()), ..Default::default() }),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| Previews::new(folder.clone(), window, cx)),
-        )
-        .expect("open window");
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions { title: Some(APP_NAME.into()), ..Default::default() }),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| Previews::new(start.clone(), window, cx)),
+            )
+            .expect("open window");
+        window
+            .update(cx, |view, window, _| {
+                window.focus(&view.focus);
+            })
+            .ok();
         cx.activate(true);
     });
 }

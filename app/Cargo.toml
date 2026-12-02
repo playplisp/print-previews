@@ -18,3 +18,9 @@ gpui = "0.2.2"
 image = { version = "0.25", default-features = false }
 smallvec = "1.6"
 dirs = "6"
+unicode-segmentation = "1.10"
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
