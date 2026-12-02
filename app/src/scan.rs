@@ -34,29 +34,31 @@ pub fn scan(root: &Path, subfolders: bool, sort: Sort) -> Listing {
     match std::fs::read_dir(root) {
         Ok(rd) => {
             for e in rd.flatten() {
-                let Ok(ft) = e.file_type() else { continue };
+                let Some(k) = kind(&e) else { continue };
                 let p = e.path();
-                if ft.is_dir() && !is_hidden(&e) {
+                if k.dir && !is_hidden(&e) {
                     out.folders.push(p);
-                } else if ft.is_file() && pp_mesh::is_model(&p) {
-                    out.models.push(model(root, &p, e.metadata().ok()));
+                } else if k.file && pp_mesh::is_model(&p) {
+                    out.models.push(model(root, &p, std::fs::metadata(&p).ok()));
                 }
             }
         }
         Err(e) => out.error = Some(e.to_string()),
     }
     if subfolders {
-        // Walk the tree without following links; unreadable folders are skipped.
+        // Walk the tree. Hidden folders are skipped, as in the flat listing. Linked folders
+        // below the top level are not followed (a link can make a loop); linked files are
+        // listed. Unreadable folders are skipped.
         let mut stack = std::mem::take(&mut out.folders);
         while let Some(dir) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&dir) else { continue };
             for e in rd.flatten() {
-                let Ok(ft) = e.file_type() else { continue };
+                let Some(k) = kind(&e) else { continue };
                 let p = e.path();
-                if ft.is_dir() {
+                if k.dir && !k.link && !is_hidden(&e) {
                     stack.push(p);
-                } else if ft.is_file() && pp_mesh::is_model(&p) {
-                    out.models.push(model(root, &p, e.metadata().ok()));
+                } else if k.file && pp_mesh::is_model(&p) {
+                    out.models.push(model(root, &p, std::fs::metadata(&p).ok()));
                 }
             }
         }
@@ -67,6 +69,24 @@ pub fn scan(root: &Path, subfolders: bool, sort: Sort) -> Listing {
         Sort::Newest => out.models.sort_by_key(|m| std::cmp::Reverse(m.key.modified)),
     }
     out
+}
+
+struct Kind {
+    dir: bool,
+    file: bool,
+    link: bool,
+}
+
+/// What an entry is, looking through symbolic links (and junctions) so linked folders and
+/// files are shown. None for a broken link or an unreadable entry.
+fn kind(e: &std::fs::DirEntry) -> Option<Kind> {
+    let ft = e.file_type().ok()?;
+    if ft.is_symlink() {
+        let m = std::fs::metadata(e.path()).ok()?;
+        Some(Kind { dir: m.is_dir(), file: m.is_file(), link: true })
+    } else {
+        Some(Kind { dir: ft.is_dir(), file: ft.is_file(), link: false })
+    }
 }
 
 fn model(root: &Path, p: &Path, meta: Option<std::fs::Metadata>) -> Model {
@@ -130,7 +150,11 @@ mod tests {
         std::fs::write(root.join("Sub").join("c.obj"), b"x").unwrap();
         std::fs::write(root.join("Sub").join("Deep").join("d.3mf"), b"x").unwrap();
         #[cfg(not(windows))]
-        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        {
+            std::fs::create_dir_all(root.join(".hidden")).unwrap();
+            std::fs::create_dir_all(root.join("Sub").join(".git")).unwrap();
+            std::fs::write(root.join("Sub").join(".git").join("x.stl"), b"x").unwrap();
+        }
         root
     }
 

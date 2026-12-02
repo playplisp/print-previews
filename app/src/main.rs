@@ -33,6 +33,8 @@ use theme::{Mode, Theme};
 const APP_NAME: &str = "P'lisp Model Previews";
 /// A second click on the same model within this time does not open it again.
 const DOUBLE_OPEN_GUARD: Duration = Duration::from_secs(3);
+/// How long a status-bar message stays before the counts come back.
+const NOTICE_TIME: Duration = Duration::from_secs(6);
 
 actions!(previews, [GoUp, Refresh, FocusFilter, FocusAddress, CloseMenu]);
 
@@ -104,7 +106,10 @@ struct Previews {
     folder: PathBuf,
     folders: Vec<PathBuf>,
     tiles: Vec<Tile>,
+    /// A message in the status bar; it goes back to the counts after `status_until`.
+    /// A folder-read error has no end time and stays until a read succeeds.
     status: SharedString,
+    status_until: Option<Instant>,
     address: Entity<TextInput>,
     filter: Entity<TextInput>,
     menu: Option<Menu>,
@@ -165,6 +170,11 @@ impl Previews {
                 if v.watch.as_ref().is_some_and(|w| w.take_due()) && v.folder.is_dir() {
                     v.reload(cx);
                 }
+                if v.status_until.is_some_and(|t| Instant::now() >= t) {
+                    v.status = "".into();
+                    v.status_until = None;
+                    cx.notify();
+                }
             });
             if alive.is_err() {
                 break;
@@ -180,6 +190,7 @@ impl Previews {
             folders: Vec::new(),
             tiles: Vec::new(),
             status: "".into(),
+            status_until: None,
             address,
             filter,
             menu: None,
@@ -235,10 +246,9 @@ impl Previews {
     // ---- navigation
 
     fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let path = std::path::absolute(&path).unwrap_or(path);
+        let path = normalize(&std::path::absolute(&path).unwrap_or(path));
         if path.as_os_str().is_empty() || !path.is_dir() {
-            self.status = format!("There is no folder at {}", path.display()).into();
-            cx.notify();
+            self.notice(format!("There is no folder at {}", path.display()), cx);
             return;
         }
         self.folder = path;
@@ -250,6 +260,7 @@ impl Previews {
         self.filter.update(cx, |i, cx| i.set_text("", cx));
         self.menu = None;
         self.status = "".into();
+        self.status_until = None;
         self.generation += 1;
         self.queue.clear();
         self.queued.clear();
@@ -303,11 +314,25 @@ impl Previews {
                 None => Tile::new(m),
             })
             .collect();
-        if let Some(e) = listing.error {
-            self.status = e.into();
+        match listing.error {
+            Some(e) => {
+                self.status = e.into();
+                self.status_until = None;
+            }
+            None if self.status_until.is_none() => self.status = "".into(),
+            None => {}
         }
+        // Drop queued renders for files that are gone, and forget them, so they queue
+        // again if they come back unchanged.
         let present: HashSet<&Key> = self.tiles.iter().map(|t| &t.key).collect();
-        self.queue.retain(|(_, k)| present.contains(k));
+        let queued = &mut self.queued;
+        self.queue.retain(|(_, k)| {
+            let keep = present.contains(k);
+            if !keep {
+                queued.remove(k);
+            }
+            keep
+        });
         let generation = self.generation;
         for t in &self.tiles {
             if t.image.is_none() && !t.failed && self.queued.insert(t.key.clone()) {
@@ -400,15 +425,21 @@ impl Previews {
         }
         self.last_open = Some((path.clone(), Instant::now()));
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.status = match slicer::open(&self.settings.slicer, &path) {
+        let msg = match slicer::open(&self.settings.slicer, &path) {
             Ok(Some(program)) => format!("Opening {name} in {program}…"),
             Ok(None) => {
                 cx.open_with_system(&path);
                 format!("Opening {name}…")
             }
             Err(e) => format!("Could not start the slicer: {e}"),
-        }
-        .into();
+        };
+        self.notice(msg, cx);
+    }
+
+    /// Show a message in the status bar for a few seconds.
+    fn notice(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.status = msg.into();
+        self.status_until = Some(Instant::now() + NOTICE_TIME);
         cx.notify();
     }
 
@@ -461,7 +492,7 @@ impl Previews {
             MenuAct::Reveal(p) => cx.reveal_path(&p),
             MenuAct::CopyPath(p) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()));
-                self.status = "Path copied.".into();
+                self.notice("Path copied.", cx);
             }
             MenuAct::RenderAgain(p) => self.render_again(&p, cx),
             MenuAct::ChooseSlicer => self.choose_slicer(cx),
@@ -534,6 +565,27 @@ impl Previews {
         self.menu = Some(Menu { kind, at });
         cx.notify();
     }
+}
+
+/// Resolve `.` and `..` without touching the disk (`std::path::absolute` keeps `..` on Unix).
+fn normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `..` at the root stays at the root.
+                if out.parent().is_some() {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(c);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn reveal_label() -> &'static str {
@@ -1021,4 +1073,17 @@ fn main() {
             .ok();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_resolves_dot_dot_and_stops_at_the_root() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let p = Path::new(root).join("a").join("b").join("..").join(".").join("c");
+        assert_eq!(normalize(&p), Path::new(root).join("a").join("c"));
+        assert_eq!(normalize(&Path::new(root).join("..").join("x")), Path::new(root).join("x"));
+    }
 }

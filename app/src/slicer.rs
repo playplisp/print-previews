@@ -59,7 +59,12 @@ pub fn open(choice: &Slicer, model: &Path) -> Result<Option<String>, String> {
     };
     #[cfg(not(target_os = "macos"))]
     let result = Command::new(&exe).arg(model).spawn();
-    result.map(|_| Some(program_name(&exe))).map_err(|e| e.to_string())
+    let mut child = result.map_err(|e| e.to_string())?;
+    // Reap the child when it exits, so it does not stay a zombie on Linux and macOS.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(Some(program_name(&exe)))
 }
 
 fn find_prusa() -> Option<PathBuf> {
