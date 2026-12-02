@@ -58,7 +58,7 @@ pub fn render(m: &Mesh, view: View, palette: &[[u8; 3]]) -> Preview {
     let mut p = vec![0f32; m.v.len()];
     let (mut pminx, mut pminy, mut pmaxx, mut pmaxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     let (mut dmin, mut dmax) = (f32::MAX, f32::MIN);
-    for (i, v) in m.v.chunks_exact(3).enumerate() {
+    for (i, v) in m.v.as_chunks::<3>().0.iter().enumerate() {
         let (x, y, z) = ((v[0] - c[0]) as f64, (v[1] - c[1]) as f64, (v[2] - c[2]) as f64);
         let (rx, ry) = (x * cy - y * sy, x * sy + y * cy);
         let (px, py, pd) = (rx as f32, (se * ry + ce * z) as f32, (-ce * ry + se * z) as f32);
@@ -76,7 +76,7 @@ pub fn render(m: &Mesh, view: View, palette: &[[u8; 3]]) -> Preview {
     let scale = s as f32 * 0.88 / extent;
     let ox = s as f32 / 2.0 - (pminx + pmaxx) / 2.0 * scale;
     let oy = s as f32 / 2.0 + (pminy + pmaxy) / 2.0 * scale;
-    for q in p.chunks_exact_mut(3) {
+    for q in p.as_chunks_mut::<3>().0 {
         q[0] = q[0] * scale + ox;
         q[1] = oy - q[1] * scale;
     }
@@ -184,11 +184,11 @@ pub fn render(m: &Mesh, view: View, palette: &[[u8; 3]]) -> Preview {
                     }
                 }
             }
-            if cnt > 0 {
+            if let (Some(r), Some(g), Some(b)) = (r.checked_div(cnt), g.checked_div(cnt), b.checked_div(cnt)) {
                 let o = (y * OUT_SIZE + x) * 4;
-                rgba[o] = (r / cnt) as u8;
-                rgba[o + 1] = (g / cnt) as u8;
-                rgba[o + 2] = (b / cnt) as u8;
+                rgba[o] = r as u8;
+                rgba[o + 1] = g as u8;
+                rgba[o + 2] = b as u8;
                 rgba[o + 3] = (cnt * 255 / (SS * SS) as u32) as u8;
             }
         }
@@ -202,7 +202,7 @@ pub fn info(m: &Mesh) -> String {
     let tris = m.triangles().to_string();
     let mut grouped = String::new();
     for (i, ch) in tris.chars().enumerate() {
-        if i > 0 && (tris.len() - i) % 3 == 0 {
+        if i > 0 && (tris.len() - i).is_multiple_of(3) {
             grouped.push(',');
         }
         grouped.push(ch);

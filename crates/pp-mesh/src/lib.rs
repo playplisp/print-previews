@@ -32,7 +32,7 @@ impl Mesh {
         }
         let mut lo = [f32::MAX; 3];
         let mut hi = [f32::MIN; 3];
-        for p in self.v.chunks_exact(3) {
+        for p in self.v.as_chunks::<3>().0 {
             for k in 0..3 {
                 lo[k] = lo[k].min(p[k]);
                 hi[k] = hi[k].max(p[k]);
@@ -106,7 +106,7 @@ pub fn embedded_thumbnail(path: &Path) -> Option<Vec<u8>> {
     for i in 0..zip.len() {
         let f = zip.by_index(i).ok()?;
         let name = f.name().to_ascii_lowercase();
-        if name.starts_with("metadata/") && name.ends_with(".png") && best.as_ref().map_or(true, |b| f.size() > b.1) {
+        if name.starts_with("metadata/") && name.ends_with(".png") && best.as_ref().is_none_or(|b| f.size() > b.1) {
             best = Some((f.name().to_string(), f.size()));
         }
     }
@@ -145,7 +145,7 @@ pub fn load_stl(data: &[u8]) -> Result<Mesh, Error> {
                 if p.len() >= 3 {
                     m.v.extend_from_slice(&p[..3]);
                     corners += 1;
-                    if corners % 3 == 0 {
+                    if corners.is_multiple_of(3) {
                         m.part.push(0);
                     }
                 }
@@ -296,7 +296,7 @@ fn emit(files: &HashMap<String, ModelFile>, file: &str, id: &str, t: &Transform,
     }
     let Some(obj) = files.get(file).and_then(|f| f.objects.get(id)) else { return };
     let v = &obj.verts;
-    for tri in obj.tris.chunks_exact(3) {
+    for tri in obj.tris.as_chunks::<3>().0 {
         for &vi in tri {
             let vi = vi as usize * 3;
             if vi + 2 >= v.len() {
