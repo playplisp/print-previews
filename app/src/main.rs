@@ -4,6 +4,9 @@
 //! subfolders, sort, filter, refresh, watcher, slicer choice, right-click menu).
 //! The plan is docs/DESIGN.md.
 
+// Release builds on Windows open without a console window; debug builds keep it for logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod grid;
 mod input;
 mod scan;
