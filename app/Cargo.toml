@@ -3,6 +3,7 @@ name = "plisp-model-previews"
 description = "P'lisp Model Previews: big rendered previews of 3MF, STL and OBJ files"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]

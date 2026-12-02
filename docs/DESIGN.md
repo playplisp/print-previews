@@ -163,7 +163,7 @@ The default when the wizard is skipped is **Intermediate**.
 
 - A slim title-bar toolbar: back/up, a breadcrumb path (click a crumb to jump, click empty space to type a path), search, sort, a size slider and a slicer menu.
 - A left sidebar that can be hidden: Recent, Favourites (pin any folder), Downloads, Desktop, Documents.
-- A virtualised grid (GPUI `uniform_list` by rows) so 10,000 tiles scroll smoothly.
+- A virtualised grid (GPUI `uniform_list` by rows) so 10,000 tiles scroll smoothly. Keep decoded images only for tiles near the view, at tile size, and read the rest from the disk cache. (The tracer holds every 640 px image in memory, about 1.6 MB per model.)
 - A tile shows the preview, the name, and one line with date, size, print time and fit badge.
 - A status bar shows the model count, the render queue and the active printer.
 

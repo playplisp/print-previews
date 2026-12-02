@@ -67,7 +67,12 @@ impl Previews {
             let queue = queue.clone();
             cx.spawn(async move |this, cx| loop {
                 let Some((i, path)) = queue.lock().unwrap().pop_front() else { break };
-                let result = cx.background_executor().spawn(async move { render_file(&path) }).await;
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        std::panic::catch_unwind(|| render_file(&path)).unwrap_or_else(|_| Err("could not read".into()))
+                    })
+                    .await;
                 let alive = this.update(cx, |view, cx| {
                     if let Some(tile) = view.tiles.get_mut(i) {
                         match result {
@@ -273,6 +278,7 @@ fn main() {
         .nth(1)
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
+        .map(|p| std::path::absolute(&p).unwrap_or(p))
         .or_else(dirs::download_dir)
         .unwrap_or_else(|| PathBuf::from("."));
 

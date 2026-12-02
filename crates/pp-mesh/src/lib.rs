@@ -10,6 +10,13 @@ use std::path::Path;
 
 use quick_xml::events::{BytesStart, Event};
 
+/// Stop adding triangles past this count (about 720 MB of vertices).
+pub const MAX_TRIANGLES: usize = 20_000_000;
+/// Largest uncompressed .model part read from a 3MF (guards against zip bombs).
+const MAX_PART_BYTES: u64 = 1 << 30;
+/// Largest embedded thumbnail read from a 3MF.
+const MAX_THUMB_BYTES: u64 = 32 << 20;
+
 #[derive(Debug, Default, Clone)]
 pub struct Mesh {
     /// x, y, z for each corner: 9 floats per triangle.
@@ -112,17 +119,20 @@ pub fn embedded_thumbnail(path: &Path) -> Option<Vec<u8>> {
     }
     let (name, _) = best?;
     let mut out = Vec::new();
-    zip.by_name(&name).ok()?.read_to_end(&mut out).ok()?;
-    Some(out)
+    zip.by_name(&name).ok()?.take(MAX_THUMB_BYTES + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 <= MAX_THUMB_BYTES).then_some(out)
 }
 
 // ---------------------------------------------------------------- STL
 
 pub fn load_stl(data: &[u8]) -> Result<Mesh, Error> {
     let mut m = Mesh { unit: "mm", ..Default::default() };
+    // Binary when the triangle count matches the length exactly, or when the file is long
+    // enough for it and does not look like ASCII (some exporters pad binary files).
     let binary = data.len() >= 84 && {
         let n = u32::from_le_bytes(data[80..84].try_into().unwrap()) as u64;
-        84 + n * 50 == data.len() as u64
+        let need = 84 + n * 50;
+        need == data.len() as u64 || (need <= data.len() as u64 && !data.starts_with(b"solid"))
     };
     if binary {
         let n = u32::from_le_bytes(data[80..84].try_into().unwrap()) as usize;
@@ -230,8 +240,11 @@ pub fn load_3mf<R: Read + std::io::Seek>(reader: R) -> Result<Mesh, Error> {
             continue;
         }
         let key = format!("/{}", f.name().trim_start_matches('/')).to_ascii_lowercase();
-        let mut xml = Vec::with_capacity(f.size() as usize);
-        f.read_to_end(&mut xml)?;
+        let mut xml = Vec::new();
+        (&mut f).take(MAX_PART_BYTES + 1).read_to_end(&mut xml)?;
+        if xml.len() as u64 > MAX_PART_BYTES {
+            return Err(Error::Format("a model part is larger than 1 GB".into()));
+        }
         files.insert(key.clone(), parse_model(&xml)?);
         order.push(key);
     }
@@ -247,9 +260,21 @@ pub fn load_3mf<R: Read + std::io::Seek>(reader: R) -> Result<Mesh, Error> {
         .map(|c| (c.file.clone().unwrap_or_else(|| root.clone()), c.object.clone(), c.transform.unwrap_or(IDENTITY)))
         .collect();
     if build.is_empty() {
+        // No build items: show every object that no other object uses as a component,
+        // in a stable order.
+        let used: std::collections::HashSet<(String, String)> = files
+            .iter()
+            .flat_map(|(key, mf)| {
+                mf.objects.values().flat_map(move |o| {
+                    o.components.iter().map(move |c| (c.file.clone().unwrap_or_else(|| key.clone()), c.object.clone()))
+                })
+            })
+            .collect();
         let mut part = 0u8;
         for key in &order {
-            let ids: Vec<String> = files[key].objects.keys().cloned().collect();
+            let mut ids: Vec<String> =
+                files[key].objects.keys().filter(|id| !used.contains(&(key.clone(), (*id).clone()))).cloned().collect();
+            ids.sort_by(|a, b| a.parse::<u64>().ok().cmp(&b.parse::<u64>().ok()).then_with(|| a.cmp(b)));
             for id in ids {
                 emit(&files, key, &id, &IDENTITY, &mut mesh, part, 0);
                 part = part.wrapping_add(1);
@@ -291,18 +316,38 @@ fn mul(a: &Transform, b: &Transform) -> Transform {
 }
 
 fn emit(files: &HashMap<String, ModelFile>, file: &str, id: &str, t: &Transform, mesh: &mut Mesh, part: u8, depth: u32) {
-    if depth > 16 {
+    let mut stack = Vec::new();
+    emit_inner(files, file, id, t, mesh, part, depth, &mut stack);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_inner(
+    files: &HashMap<String, ModelFile>,
+    file: &str,
+    id: &str,
+    t: &Transform,
+    mesh: &mut Mesh,
+    part: u8,
+    depth: u32,
+    stack: &mut Vec<(String, String)>,
+) {
+    // Depth, cycle and size limits: a hostile file can reference itself or fan out
+    // components exponentially.
+    if depth > 16 || mesh.part.len() >= MAX_TRIANGLES || stack.iter().any(|(f, i)| f == file && i == id) {
         return;
     }
     let Some(obj) = files.get(file).and_then(|f| f.objects.get(id)) else { return };
     let v = &obj.verts;
     for tri in obj.tris.as_chunks::<3>().0 {
+        if mesh.part.len() >= MAX_TRIANGLES {
+            return;
+        }
+        // Drop a triangle with any out-of-range index rather than invent a vertex.
+        if tri.iter().any(|&vi| vi as usize * 3 + 2 >= v.len()) {
+            continue;
+        }
         for &vi in tri {
             let vi = vi as usize * 3;
-            if vi + 2 >= v.len() {
-                mesh.v.extend_from_slice(&[0.0; 3]);
-                continue;
-            }
             let (x, y, z) = (v[vi] as f64, v[vi + 1] as f64, v[vi + 2] as f64);
             mesh.v.push((x * t[0] + y * t[3] + z * t[6] + t[9]) as f32);
             mesh.v.push((x * t[1] + y * t[4] + z * t[7] + t[10]) as f32);
@@ -310,10 +355,12 @@ fn emit(files: &HashMap<String, ModelFile>, file: &str, id: &str, t: &Transform,
         }
         mesh.part.push(part);
     }
+    stack.push((file.to_string(), id.to_string()));
     for c in &obj.components {
         let f = c.file.clone().unwrap_or_else(|| file.to_string());
-        emit(files, &f, &c.object, &mul(&c.transform.unwrap_or(IDENTITY), t), mesh, part, depth + 1);
+        emit_inner(files, &f, &c.object, &mul(&c.transform.unwrap_or(IDENTITY), t), mesh, part, depth + 1, stack);
     }
+    stack.pop();
 }
 
 fn attr(e: &BytesStart, local: &[u8]) -> Option<String> {
@@ -463,5 +510,53 @@ mod tests {
         let m = load_3mf(buf).unwrap();
         assert_eq!(m.triangles(), 1);
         assert_eq!(m.bounds().unwrap(), ([10., 0., 5.], [11., 1., 5.]));
+    }
+
+    fn zip_model(xml: &[u8]) -> std::io::Cursor<Vec<u8>> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            w.start_file("3D/3dmodel.model", zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut w, xml).unwrap();
+            w.finish().unwrap();
+        }
+        buf.set_position(0);
+        buf
+    }
+
+    #[test]
+    fn threemf_self_referencing_component_terminates() {
+        let xml = br#"<model unit="millimeter"><resources>
+  <object id="1"><mesh>
+   <vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices>
+   <triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh>
+   <components><component objectid="1"/><component objectid="1"/></components></object>
+ </resources><build><item objectid="1"/></build></model>"#;
+        let m = load_3mf(zip_model(xml)).unwrap();
+        assert_eq!(m.triangles(), 1);
+    }
+
+    #[test]
+    fn threemf_bad_index_drops_the_triangle() {
+        let xml = br#"<model unit="millimeter"><resources>
+  <object id="1"><mesh>
+   <vertices><vertex x="5" y="5" z="5"/><vertex x="6" y="5" z="5"/><vertex x="5" y="6" z="5"/></vertices>
+   <triangles><triangle v1="0" v2="1" v3="2"/><triangle v1="0" v2="1" v3="99"/></triangles></mesh></object>
+ </resources><build/></model>"#;
+        let m = load_3mf(zip_model(xml)).unwrap();
+        assert_eq!(m.triangles(), 1);
+        assert_eq!(m.bounds().unwrap().0, [5., 5., 5.]);
+    }
+
+    #[test]
+    fn padded_binary_stl_is_still_binary() {
+        let mut d = vec![b'x'; 80];
+        d.extend_from_slice(&1u32.to_le_bytes());
+        d.extend_from_slice(&[0u8; 12]);
+        for f in [0f32, 0., 0., 4., 0., 0., 0., 5., 6.] {
+            d.extend_from_slice(&f.to_le_bytes());
+        }
+        d.extend_from_slice(&[0u8; 2 + 16]);
+        assert_eq!(load_stl(&d).unwrap().triangles(), 1);
     }
 }
