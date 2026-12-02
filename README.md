@@ -23,7 +23,7 @@ Get it from the [releases page](../../releases/latest). Each release has one fil
 The builds are not code-signed yet, so each system warns the first time:
 
 - **Windows:** SmartScreen may say "Windows protected your PC". Click **More info**, then **Run anyway**.
-- **macOS:** right-click the app, choose **Open**, then **Open** again. Or open **System Settings ▸ Privacy & Security** and click **Open Anyway**.
+- **macOS:** open the app once and close the warning. Then open **System Settings ▸ Privacy & Security**, click **Open Anyway**, and confirm. (On macOS 14 and earlier, right-click the app and choose **Open** also works.)
 
 ## Quick start
 
@@ -34,7 +34,7 @@ The builds are not code-signed yet, so each system warns the first time:
 ## What it does
 
 - **Big previews, drawn on the GPU.** Each model is rendered from its mesh in a three-quarter view, with one colour per part. Without a usable GPU it renders on the CPU instead.
-- **Spin on hover.** Rest the pointer on a model and it turns, so you can see the back. This needs a GPU.
+- **Spin on hover.** Rest the pointer on a model and it turns, so you can see the back. This needs a GPU, and it is off while Easy Read is on (less motion).
 - **Click to open.** **Opens in ▾** picks PrusaSlicer, Bambu Studio, OrcaSlicer, Cura or any other program, or the system's default app.
 - **Watches the folder.** New, deleted, renamed and re-saved files show up on their own.
 - **File-manager browsing.** Folder tiles, **Up** (or Backspace), an address bar, **Places** (recent folders, Downloads, Desktop, Documents) and drag-and-drop of a folder onto the window.
