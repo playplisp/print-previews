@@ -120,7 +120,7 @@ fn render_file(path: &Path) -> Result<(Arc<RenderImage>, String), String> {
     }
     let p = pp_render::render(&mesh, pp_render::View::default(), &pp_render::PALETTE);
     let mut px = p.rgba;
-    for c in px.chunks_exact_mut(4) {
+    for c in px.as_chunks_mut::<4>().0 {
         // GPUI wants premultiplied BGRA
         let a = c[3] as u32;
         let (r, g, b) = (c[0] as u32 * a / 255, c[1] as u32 * a / 255, c[2] as u32 * a / 255);
