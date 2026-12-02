@@ -149,8 +149,9 @@ struct Previews {
     spin_when_ready: bool,
     /// While the scrollbar thumb is dragged: (mouse y, scroll position) when the drag began.
     scroll_drag: Option<(Pixels, Pixels)>,
-    /// `PP_SHOT=scrolled`: scroll part way down once the grid has laid out.
-    scroll_when_ready: bool,
+    /// `PP_SHOT=scrolled` / `bottom`: scroll half way / all the way down (a fraction) once the
+    /// grid has laid out.
+    scroll_when_ready: Option<f32>,
     /// When the window last became the active window.
     activated_at: Option<Instant>,
     /// The current click is the one that brought the window to the front: it only focuses
@@ -259,7 +260,7 @@ impl Previews {
             spin_seq: 0,
             spin_when_ready: false,
             scroll_drag: None,
-            scroll_when_ready: false,
+            scroll_when_ready: None,
             activated_at: None,
             activating_click: false,
         };
@@ -281,7 +282,7 @@ impl Previews {
     }
 
     /// `PP_SHOT` puts the window in a known state for docs screenshots and manual checks:
-    /// `places`, `slicer`, `settings`, `tile`, `sub`, `newest`, `spin`, `scrolled`, `filter=<text>` or
+    /// `places`, `slicer`, `settings`, `tile`, `sub`, `newest`, `spin`, `scrolled`, `bottom`, `filter=<text>` or
     /// `wizard=<page 1-4>`, comma-separated.
     fn screenshot_setup(&mut self, cx: &mut Context<Self>) {
         let Ok(spec) = std::env::var("PP_SHOT") else {
@@ -310,7 +311,8 @@ impl Previews {
                 }
                 // The first tile turns as if hovered, once its still preview is ready.
                 "spin" => self.spin_when_ready = true,
-                "scrolled" => self.scroll_when_ready = true,
+                "scrolled" => self.scroll_when_ready = Some(0.5),
+                "bottom" => self.scroll_when_ready = Some(1.0),
                 p if p.starts_with("wizard=") => {
                     let page = p["wizard=".len()..].parse::<usize>().unwrap_or(1).max(1);
                     self.open_wizard(page - 1, cx);
@@ -1336,9 +1338,9 @@ impl Render for Previews {
             .child(div().flex().flex_row().justify_center().child(content));
 
         let mut grid = div().flex_1().min_h_0().relative().child(scroller);
-        if let Some(bar) = scrollbar(&self.scroll).filter(|_| self.scroll_when_ready) {
-            self.scroll_when_ready = false;
-            self.scroll.set_offset(point(px(0.), px(-(bar.max / 2.0))));
+        if let Some((bar, at)) = scrollbar(&self.scroll).zip(self.scroll_when_ready) {
+            self.scroll_when_ready = None;
+            self.scroll.set_offset(point(px(0.), px(-(bar.max * at))));
             cx.notify();
         }
         if let Some(bar) = scrollbar(&self.scroll) {
