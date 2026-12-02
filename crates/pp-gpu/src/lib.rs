@@ -190,27 +190,8 @@ impl GpuRenderer {
 
     fn render_inner(&self, m: &Mesh, view: View, palette: &[[u8; 3]]) -> Option<Preview> {
         let (lo, hi) = m.bounds()?;
-        let n = m.triangles();
-        let bytes = n as u64 * 3 * 16;
-        if bytes == 0 || bytes > self.max_buffer || n > MAX_GPU_TRIANGLES {
-            return None;
-        }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner()); // holds no state
-
-        // Vertices: position + packed part colour.
-        let mut verts: Vec<u8> = Vec::with_capacity(bytes as usize);
-        for t in 0..n {
-            let pc = palette[m.part[t] as usize % palette.len()];
-            let rgba = [pc[0], pc[1], pc[2], 255];
-            for k in 0..3 {
-                let o = t * 9 + k * 3;
-                for f in &m.v[o..o + 3] {
-                    verts.extend_from_slice(&f.to_le_bytes());
-                }
-                verts.extend_from_slice(&rgba);
-            }
-        }
-
+        let (vbuf, count) = self.upload(m, palette)?;
         // The same projection and fit as pp_render.
         let (yaw, el) = (view.yaw.to_radians(), view.elevation.to_radians());
         let (cy, sy, ce, se) = (yaw.cos(), yaw.sin(), el.cos(), el.sin());
@@ -230,32 +211,84 @@ impl GpuRenderer {
         }
         let extent = (pmaxx - pminx).max(pmaxy - pminy).max(1e-6);
         let range = (dmax - dmin).max(1e-6);
-        let uniforms: [f32; 16] = [
-            cy as f32,
-            sy as f32,
-            ce as f32,
-            se as f32,
-            c[0],
-            c[1],
-            c[2],
-            0.0,
-            ((pminx + pmaxx) / 2.0) as f32,
-            ((pminy + pmaxy) / 2.0) as f32,
-            (2.0 * 0.88 / extent) as f32,
-            0.0,
-            dmax as f32,
-            (1.0 / range) as f32,
-            0.02,
-            0.0,
-        ];
+        let u = uniforms(view, c, [(pminx + pmaxx) / 2.0, (pminy + pmaxy) / 2.0], extent, dmax, range);
+        self.draw(&vbuf, count, &u, OUT_SIZE as u32)
+    }
 
-        let d = &self.device;
-        let vbuf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    /// Upload a mesh once for a spin preview: frames then only change the view. None when
+    /// the mesh is too big or the GPU fails.
+    pub fn prepare_spin(&self, m: &Mesh, palette: &[[u8; 3]]) -> Option<Spin> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (lo, hi) = m.bounds()?;
+            let (vbuf, count) = self.upload(m, palette)?;
+            let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+            // A fit that holds at every yaw, so the model does not zoom as it turns: the
+            // smallest upright cylinder around the centre (radius in plan, half height).
+            let r2 = m
+                .v
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|v| {
+                    let (x, y) = ((v[0] - c[0]) as f64, (v[1] - c[1]) as f64);
+                    x * x + y * y
+                })
+                .fold(0.0f64, f64::max);
+            let half_h = ((hi[2] - lo[2]) as f64 / 2.0).max(0.0);
+            Some(Spin { vbuf, count, center: c, radius: r2.sqrt().max(1e-6), half_height: half_h })
+        }))
+        .ok()
+        .flatten()
+    }
+
+    /// One frame of a spin preview, `size` px square (a multiple of 64).
+    pub fn spin_frame(&self, spin: &Spin, view: View, size: u32) -> Option<Preview> {
+        let (r, h) = (spin.radius, spin.half_height);
+        let el = view.elevation.to_radians();
+        let (ce, se) = (el.cos(), el.sin());
+        // Projected half sizes of the cylinder: width r, height r·sin(el) + h·cos(el);
+        // depth reaches r·cos(el) + h·sin(el) either side.
+        let extent = (2.0 * r).max(2.0 * (r * se.abs() + h * ce.abs()));
+        let depth = r * ce.abs() + h * se.abs();
+        let u = uniforms(view, spin.center, [0.0, 0.0], extent, depth, 2.0 * depth);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.draw(&spin.vbuf, spin.count, &u, size)
+        }))
+        .ok()
+        .flatten()
+    }
+
+    /// Vertices (position + packed part colour) in one GPU buffer.
+    fn upload(&self, m: &Mesh, palette: &[[u8; 3]]) -> Option<(wgpu::Buffer, u32)> {
+        let n = m.triangles();
+        let bytes = n as u64 * 3 * 16;
+        if bytes == 0 || bytes > self.max_buffer || n > MAX_GPU_TRIANGLES {
+            return None;
+        }
+        let mut verts: Vec<u8> = Vec::with_capacity(bytes as usize);
+        for t in 0..n {
+            let pc = palette[m.part[t] as usize % palette.len()];
+            let rgba = [pc[0], pc[1], pc[2], 255];
+            for k in 0..3 {
+                let o = t * 9 + k * 3;
+                for f in &m.v[o..o + 3] {
+                    verts.extend_from_slice(&f.to_le_bytes());
+                }
+                verts.extend_from_slice(&rgba);
+            }
+        }
+        let vbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("verts"),
             contents: &verts,
             usage: wgpu::BufferUsages::VERTEX,
         });
-        drop(verts);
+        Some((vbuf, n as u32 * 3))
+    }
+
+    /// Draw, outline, downsample and read back one `size` px image.
+    fn draw(&self, vbuf: &wgpu::Buffer, count: u32, uniforms: &[f32; 16], size: u32) -> Option<Preview> {
+        let d = &self.device;
         let ubytes: Vec<u8> = uniforms.iter().flat_map(|f| f.to_le_bytes()).collect();
         let ubuf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("view"),
@@ -263,7 +296,7 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM,
         });
 
-        let big = OUT_SIZE as u32 * SS;
+        let big = size * SS;
         let tex = |label, size: u32, format, usage| {
             d.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -279,7 +312,7 @@ impl GpuRenderer {
         let usage_in = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let color = tex("color", big, COLOR, usage_in);
         let depth = tex("depth", big, DEPTH, usage_in);
-        let out = tex("out", OUT_SIZE as u32, COLOR, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let out = tex("out", size, COLOR, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
         let (color_v, depth_v, out_v) = (
             color.create_view(&Default::default()),
             depth.create_view(&Default::default()),
@@ -301,10 +334,14 @@ impl GpuRenderer {
             ],
         });
 
-        let row = OUT_SIZE as u32 * 4; // 2560, already a multiple of 256
+        // Rows must be a multiple of 256 bytes, so sizes are multiples of 64 px.
+        let row = size * 4;
+        if !row.is_multiple_of(256) {
+            return None;
+        }
         let readback = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
-            size: (row * OUT_SIZE as u32) as u64,
+            size: (row * size) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -329,7 +366,7 @@ impl GpuRenderer {
             pass.set_pipeline(&self.draw);
             pass.set_bind_group(0, &draw_bg, &[]);
             pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.draw(0..(n as u32 * 3), 0..1);
+            pass.draw(0..count, 0..1);
         }
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -365,8 +402,41 @@ impl GpuRenderer {
         rx.recv().ok()?.ok()?;
         let rgba = slice.get_mapped_range().ok()?.to_vec();
         readback.unmap();
-        Some(Preview { size: OUT_SIZE, rgba })
+        Some(Preview { size: size as usize, rgba })
     }
+}
+
+/// A mesh kept on the GPU while its tile spins.
+pub struct Spin {
+    vbuf: wgpu::Buffer,
+    count: u32,
+    center: [f32; 3],
+    radius: f64,
+    half_height: f64,
+}
+
+/// The shader's view block: rotation, centre, fit (projected centre and NDC scale), depth.
+fn uniforms(view: View, c: [f32; 3], mid: [f64; 2], extent: f64, dmax: f64, range: f64) -> [f32; 16] {
+    let (yaw, el) = (view.yaw.to_radians(), view.elevation.to_radians());
+    let (cy, sy, ce, se) = (yaw.cos(), yaw.sin(), el.cos(), el.sin());
+    [
+        cy as f32,
+        sy as f32,
+        ce as f32,
+        se as f32,
+        c[0],
+        c[1],
+        c[2],
+        0.0,
+        mid[0] as f32,
+        mid[1] as f32,
+        (2.0 * 0.88 / extent.max(1e-6)) as f32,
+        0.0,
+        dmax as f32,
+        (1.0 / range.max(1e-6)) as f32,
+        0.02,
+        0.0,
+    ]
 }
 
 #[cfg(test)]
@@ -406,5 +476,23 @@ mod tests {
         let mean = color_err as f64 / (both as f64 * 3.0);
         assert!(cover_diff < px / 200, "coverage differs on {cover_diff} pixels");
         assert!(mean < 4.0, "mean colour error {mean}");
+    }
+
+    /// Skipped (passes) on machines with no GPU, such as CI.
+    #[test]
+    fn spin_frames_keep_the_same_scale() {
+        let Some(g) = std::panic::catch_unwind(GpuRenderer::new).ok().flatten() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let spin = g.prepare_spin(&cube(), &pp_render::PALETTE).unwrap();
+        let cover = |yaw: f64| {
+            let p = g.spin_frame(&spin, View { yaw, ..View::default() }, 256).unwrap();
+            assert_eq!(p.size, 256);
+            p.rgba.chunks(4).filter(|px| px[3] > 0).count()
+        };
+        let (a, b) = (cover(0.0), cover(45.0));
+        assert!(a > 1000 && b > a, "a cube seen corner-on covers more: {a} vs {b}");
+        assert!(g.spin_frame(&spin, View::default(), 100).is_none(), "rows must be 256-byte aligned");
     }
 }

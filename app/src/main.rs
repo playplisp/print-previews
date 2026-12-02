@@ -137,7 +137,21 @@ struct Previews {
     wizard: Option<usize>,
     /// Slicers found on this machine, listed in the wizard.
     detected: Vec<(String, PathBuf)>,
+    /// The tile turning under the pointer (docs/DESIGN.md §6.6).
+    spin: Option<SpinState>,
+    spin_seq: u64,
 }
+
+struct SpinState {
+    key: Key,
+    seq: u64,
+    frame: Option<Arc<RenderImage>>,
+}
+
+/// Spin frames: size in px (a multiple of 64), degrees per frame, time per frame.
+const SPIN_SIZE: u32 = 384;
+const SPIN_STEP: f64 = 3.0;
+const SPIN_FRAME: Duration = Duration::from_millis(33);
 
 impl Previews {
     fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -219,6 +233,8 @@ impl Previews {
             window_title: String::new(),
             wizard: None,
             detected: Vec::new(),
+            spin: None,
+            spin_seq: 0,
         };
         // Trim once at start, so many short sessions cannot grow the cache past its cap.
         cx.background_executor()
@@ -264,6 +280,13 @@ impl Previews {
                 "newest" => {
                     self.settings.sort = Sort::Newest;
                     self.reload(cx);
+                }
+                "spin" => {
+                    // The first tile turns as if hovered; the scan has not run yet, so list now.
+                    let listing = scan::scan(&self.folder, self.settings.subfolders, self.settings.sort);
+                    if let Some(m) = listing.models.into_iter().next() {
+                        self.start_spin(m.key, cx);
+                    }
                 }
                 p if p.starts_with("wizard=") => {
                     let page = p["wizard=".len()..].parse::<usize>().unwrap_or(1).max(1);
@@ -377,6 +400,77 @@ impl Previews {
         }
         self.spawn_workers(cx);
         cx.notify();
+    }
+
+    // ---- spin preview
+
+    /// Turn the hovered tile's model, drawn live on the GPU from a mesh kept there. No spin
+    /// without a GPU, or with Easy Read on (it turns on reduced motion).
+    fn start_spin(&mut self, key: Key, cx: &mut Context<Self>) {
+        if self.settings.easy_read || matches!(GPU.get(), Some(None)) || self.wizard.is_some() {
+            return;
+        }
+        if self.spin.as_ref().is_some_and(|s| s.key == key) {
+            return;
+        }
+        self.stop_spin(cx);
+        self.spin_seq += 1;
+        let seq = self.spin_seq;
+        self.spin = Some(SpinState { key: key.clone(), seq, frame: None });
+        let path = key.path.clone();
+        cx.spawn(async move |this, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let mesh = load_mesh(&path)?;
+                    gpu()?.prepare_spin(&mesh, &pp_render::PALETTE)
+                })
+                .await;
+            let Some(prepared) = prepared else { return };
+            let prepared = Arc::new(prepared);
+            let mut yaw = pp_render::View::default().yaw;
+            loop {
+                yaw = (yaw + SPIN_STEP) % 360.0;
+                let p = prepared.clone();
+                let frame = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let view = pp_render::View { yaw, ..pp_render::View::default() };
+                        let f = gpu()?.spin_frame(&p, view, SPIN_SIZE)?;
+                        let image = pp_cache::Preview::Image { size: f.size as u32, rgba: f.rgba, info: String::new() };
+                        to_gpui(image).ok().map(|(i, _)| i)
+                    })
+                    .await;
+                let Some(frame) = frame else { break };
+                let alive = this.update(cx, |v, cx| match &mut v.spin {
+                    Some(s) if s.seq == seq => {
+                        if let Some(old) = s.frame.replace(frame) {
+                            cx.drop_image(old, None);
+                        }
+                        cx.notify();
+                        true
+                    }
+                    _ => {
+                        cx.drop_image(frame, None);
+                        false
+                    }
+                });
+                if !alive.unwrap_or(false) {
+                    break;
+                }
+                cx.background_executor().timer(SPIN_FRAME).await;
+            }
+        })
+        .detach();
+    }
+
+    fn stop_spin(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.spin.take() {
+            if let Some(f) = s.frame {
+                cx.drop_image(f, None);
+            }
+            cx.notify();
+        }
     }
 
     // ---- rendering previews
@@ -753,6 +847,23 @@ fn preview_file(path: &Path, force: bool) -> Result<(Arc<RenderImage>, String), 
 /// A cached preview depends on both the loader and the renderer.
 const PREVIEW_VERSION: u32 = (pp_render::VERSION << 16) | pp_mesh::VERSION;
 
+/// The mesh for one file, from the cache when this content was loaded before.
+fn load_mesh(path: &Path) -> Option<pp_mesh::Mesh> {
+    if let Some(c) = cache() {
+        let (key, bytes) = c.key_for(path).ok()?;
+        if let Some(m) = c.mesh(&key, pp_mesh::VERSION) {
+            return Some(m);
+        }
+        let bytes = match bytes {
+            Some(b) => b,
+            None => std::fs::read(path).ok()?,
+        };
+        return pp_mesh::load_bytes(path, &bytes).ok().filter(|m| m.triangles() > 0);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    pp_mesh::load_bytes(path, &bytes).ok().filter(|m| m.triangles() > 0)
+}
+
 fn load_and_render(path: &Path, bytes: &[u8]) -> (pp_cache::Preview, Option<pp_mesh::Mesh>) {
     let mesh = match pp_mesh::load_bytes(path, bytes) {
         Ok(m) if m.triangles() > 0 => m,
@@ -997,7 +1108,8 @@ impl Render for Previews {
                     .items_center()
                     .justify_center()
                     .overflow_hidden();
-                let well = match &tile.image {
+                let spinning = self.spin.as_ref().filter(|s| s.key == tile.key).and_then(|s| s.frame.as_ref());
+                let well = match spinning.or(tile.image.as_ref()) {
                     Some(image) => well.child(img(image.clone()).size(px(well_w)).object_fit(ObjectFit::Contain)),
                     None => {
                         well.text_color(t.text_muted).child(if tile.failed { "No preview" } else { "Rendering…" })
@@ -1008,6 +1120,16 @@ impl Render for Previews {
                 let menu_path = tile.key.path.clone();
                 div()
                     .id(("tile", i))
+                    .on_hover({
+                        let key = tile.key.clone();
+                        cx.listener(move |v, hovered: &bool, _, cx| {
+                            if *hovered {
+                                v.start_spin(key.clone(), cx);
+                            } else if v.spin.as_ref().is_some_and(|s| s.key == key) {
+                                v.stop_spin(cx);
+                            }
+                        })
+                    })
                     .w(px(tile_w))
                     .p_2()
                     .flex()

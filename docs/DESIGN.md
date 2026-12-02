@@ -69,7 +69,7 @@ The render work runs on a thread pool sized to half the cores. Visible tiles go 
 - Folder watcher. Preview cache. Settings persist (read v0.1's `settings.txt` once to migrate).
 - Test modes kept as CLI flags: `--render`, `--shot`, `--icon`.
 
-State on 2026-12-02: everything above is in v0.2 except the test-mode flags. The preview cache has a **Settings** menu with its size, **Clear cache** and **Show cache folder**. `PP_SHOT` (`places`, `slicer`, `settings`, `tile`, `sub`, `newest`, `filter=<text>`, `wizard=<1-4>`) opens the window in a known state for screenshots. Previews render in display order; visible-first ordering is still to do.
+State on 2026-12-02: everything above is in v0.2 except the test-mode flags. The preview cache has a **Settings** menu with its size, **Clear cache** and **Show cache folder**. `PP_SHOT` (`places`, `slicer`, `settings`, `tile`, `sub`, `newest`, `filter=<text>`, `wizard=<1-4>`, `spin`) opens the window in a known state for screenshots. Previews render in display order; visible-first ordering is still to do.
 
 ## 6. Deferred features (v0.2)
 
@@ -102,6 +102,8 @@ Sort by name, date, size, triangle count, print time, or fit. Filter by format, 
 ### 6.6 Spin preview
 
 On hover, the model turns, drawn live by `pp-gpu` (a few ms per frame). Keep the mesh's vertex buffer on the GPU while it spins, so each frame only changes the view. Without a GPU, pre-render about 24 frames at 256 px with `pp-render` instead.
+
+Built 2026-12-02 (`screenshot-v0.2-spin.png`): `GpuRenderer::prepare_spin` uploads the mesh once (from the mesh cache when it is there), and `spin_frame` draws one 384 px frame per 33 ms, 3° a frame (about 9 s a turn). The fit is the upright cylinder around the model, so it does not zoom as it turns. The pointer leaving the tile stops it, and each old frame is freed from GPUI's sprite atlas. No spin while Easy Read is on (reduced motion) or while the wizard is open. **Not yet:** the CPU fallback frames; without a GPU the tile stays still. `PP_SHOT=spin` turns the first tile.
 
 ### 6.7 Version grouping
 
