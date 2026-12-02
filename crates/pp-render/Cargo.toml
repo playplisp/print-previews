@@ -1,0 +1,9 @@
+[package]
+name = "pp-render"
+description = "CPU preview renderer for P'lisp Model Previews"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pp-mesh = { path = "../pp-mesh" }

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/pp-mesh", "crates/pp-render", "app"]
+
+[workspace.package]
+version = "0.2.0-dev"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/playplisp/print-previews"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Mesh loading and rendering are hot loops; keep them fast in debug builds too.
+[profile.dev.package.pp-mesh]
+opt-level = 3
+[profile.dev.package.pp-render]
+opt-level = 3
