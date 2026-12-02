@@ -1,0 +1,18 @@
+[package]
+name = "plisp-model-previews"
+description = "P'lisp Model Previews: big rendered previews of 3MF, STL and OBJ files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "plisp-model-previews"
+path = "src/main.rs"
+
+[dependencies]
+pp-mesh = { path = "../crates/pp-mesh" }
+pp-render = { path = "../crates/pp-render" }
+gpui = "0.2.2"
+image = { version = "0.25", default-features = false }
+smallvec = "1.6"
+dirs = "6"

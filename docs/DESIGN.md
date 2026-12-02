@@ -24,6 +24,9 @@ This file is the single source of truth for where P'lisp Model Previews is going
 | 2026-12-01 | Packages: Windows (x64, arm64), macOS **universal** (signed and notarized), Linux **.deb and .rpm for x86_64 and arm64**. |
 | 2026-12-01 | Printer data comes from the user's **installed** slicer profiles. Do not bundle the slicers' vendor profile bundles (they are AGPL). |
 | 2026-12-01 | Commits in this public repo use the project identity. No personal names in code, docs, commits or screenshots. Screenshots use neutral folders (for example `C:\Users\Public\Documents`). |
+| 2026-12-01 | v0.2 looks like playplisp.com's default **Neon Arcade** theme (section 7), with its fonts bundled (OFL). It has an **Easy Read** option (Atkinson Hyperlegible, bigger, higher contrast, no glow). |
+| 2026-12-01 | v0.2 has a skippable **setup wizard** (slicer, appearance, defaults) with **Beginner / Intermediate / Advanced** option sets. Skipping gives Intermediate. |
+| 2026-12-01 | Cargo builds put `target/` on another drive through `CARGO_TARGET_DIR` set in the environment, never in the repo config, because CI has no such drive. |
 
 ## 3. v0.2 goals
 
@@ -109,20 +112,52 @@ Send a sliced file to PrusaLink or OctoPrint. Only by explicit user action, neve
 
 ## 7. Interface
 
-**Theme.** Follow the OS appearance and react live when it changes. GPUI reports the window appearance and change events, so map them to two token sets:
+**Family look.** The app belongs to the same family as playplisp.com's default theme, **"Vaporwave: Neon Arcade"** (`theme-vapor-arcade` in the site's `themes.css`). Dark mode uses that theme's tokens exactly. Light mode is its daylight sibling: the same hues, deeper so they pass contrast on a pale background. Follow the OS appearance and react live when it changes (GPUI `window.appearance()` and `observe_window_appearance`). The user can pin Light or Dark in settings.
 
-| Token | Light | Dark |
+| Token | Light (daylight sibling) | Dark (Neon Arcade) |
 |---|---|---|
-| Background | `#f4f3f8` | `#0f0d1c` |
-| Surface (tile) | `#ffffff` | `#1b1830` |
-| Tile preview well | gradient `#fafafc → #e4e2ec` | gradient `#24203d → #17142a` |
-| Text | `#1a1726` | `#ece9f6` |
-| Secondary text | `#6b6680` | `#9c96b5` |
-| Accent (p'lisp purple) | `#4b2a99` | `#9b7bff` |
-| Highlight (hot pink) | `#ff4fd8` | `#ff4fd8` |
-| Hover border | accent | accent |
+| Background | `#F4F1FB` | `#0A0614` |
+| Surface (tile, bars) | `#FFFFFF` | `#160D2B` |
+| Surface 2 (hover) | `#EDE7FA` | `#1C1136` |
+| Tile preview well | gradient `#FBFAFE → #E6E0F3` | gradient `#241645 → #110A21` |
+| Line / strong line | `#DCD3F0` / `#B9A9E0` | `#2C1B52` / `#3E2670` |
+| Text / muted | `#150B2E` / `#5D5480` | `#F0FBFF` / `#8FA6C9` |
+| Accent (cyan) | `#007C8F` | `#00E5FF` |
+| Hot (pink: selection, toggles on) | `#D1166E` | `#FF2E97` |
+| Radius | 6 px (tiles 8 px) | 6 px (tiles 8 px) |
+
+**Fonts.** Bundled in the binary, all SIL Open Font License 1.1, with their licence files in `app/assets/fonts/`:
+
+| Role | Font | Used for |
+|---|---|---|
+| UI | Rubik (variable) | everything by default |
+| Display | Righteous | the app title, wizard headings |
+| LCD | VT323 | the folder path and counters, like the calculator's screen |
+| Easy Read | Atkinson Hyperlegible (Regular, Bold) | every role, when Easy Read is on |
+
+**Easy Read.** One switch, in the toolbar and in the wizard. It swaps every font for Atkinson Hyperlegible, raises the base size from 14 px to 17 px, raises the muted-text contrast, makes every line the strong line, removes glow effects, and turns on reduced motion. The tracer has the toggle; the setting persists from M2.
 
 Previews stay orange, so models read the same in both themes. Rendered previews have transparent backgrounds, so they sit on the theme's preview well.
+
+**Setup wizard.** On first launch a short wizard offers to set the app up. **"Skip, use defaults"** is on every page and closes it at once; it can be run again from the menu. Four pages:
+
+1. **Your slicer.** Detected slicers are listed (PrusaSlicer, Bambu Studio, OrcaSlicer, Cura, "system default app"). Pick one or browse to an exe/app.
+2. **Appearance.** Follow system / Light / Dark, Easy Read on or off, and tile size, each with a live preview tile.
+3. **Your defaults.** Start folder, include subfolders, sort order, and the features from section 6 on or off.
+4. **Pick a set.** Three bundles, which fill pages 2 and 3 in one click and can still be changed:
+
+| Setting | Beginner | Intermediate | Advanced |
+|---|---|---|---|
+| Tile size | Large (300 px) | Medium (240 px) | Small (180 px), dense |
+| Tile details | name only | name, size | name, size, tris, date, print time, fit badge |
+| Subfolders | off | on, grouped | on, flat |
+| Sort | name | newest first | newest first, with versions grouped (6.7) |
+| Print time / filament (6.1, 6.2) | off | on | on |
+| Fits your printer (6.3) | off | on | on, with the printer picker in the toolbar |
+| Health badge, overhang view (6.4, 6.8) | off | off | on |
+| Keyboard hints in the status bar | on | on | off |
+
+The default when the wizard is skipped is **Intermediate**.
 
 **Layout.**
 
@@ -172,7 +207,7 @@ The repo owner adds these as **repository secrets** in GitHub settings, never in
 ## 9. Milestones
 
 1. **M1, core.** `pp-mesh` and `pp-render` with golden image tests against v0.1 output. A CLI `--render` matches v0.1.
-2. **M2, parity.** The GPUI app with every item in section 5, light and dark.
+2. **M2, parity.** The GPUI app with every item in section 5, light and dark, Neon Arcade look, Easy Read, and the setup wizard with its three option sets. (Tracer done first: one window, theme-aware grid of rendered tiles, click to open.)
 3. **M3, packages.** The release workflow for all five targets. Signed and notarized Mac build.
 4. **M4, print planning.** Print time (6.1), filament (6.2), fits your printer (6.3).
 5. **M5, polish.** Health badge, sort/filter, spin preview, version grouping, overhang heatmap.
@@ -183,3 +218,4 @@ The repo owner adds these as **repository secrets** in GitHub settings, never in
 1. GPUI on Windows and Linux is newer than on macOS. Spike M2 early and confirm text rendering, IME and HiDPI on all three.
 2. CPU or GPU previews for M1? The plan is CPU first (deterministic, already proven) and GPU for the spin preview only.
 3. Windows arm64: is a cross-compiled build enough, or does it need a test on real hardware before release?
+4. The site screenshot shared on 2026-12-01 showed pink accents and a wide display face, which is closer to the site's "Sunset Grid" theme. The request named Neon Arcade (the site's default), so section 7 uses Neon Arcade. A theme picker that offers the site's other themes is a later option.
