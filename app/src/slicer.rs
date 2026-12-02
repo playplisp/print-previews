@@ -41,16 +41,108 @@ pub fn system_app_label() -> &'static str {
 
 fn program_name(p: &Path) -> String {
     let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    if stem.eq_ignore_ascii_case("prusa-slicer") || stem.eq_ignore_ascii_case("prusaslicer") {
-        "PrusaSlicer".into()
-    } else {
-        stem
+    let key = stem.to_ascii_lowercase().replace(['-', ' ', '_'], "");
+    match key.as_str() {
+        "prusaslicer" => "PrusaSlicer".into(),
+        "bambustudio" => "Bambu Studio".into(),
+        "orcaslicer" => "OrcaSlicer".into(),
+        "ultimakercura" | "cura" => "UltiMaker Cura".into(),
+        _ => stem,
     }
+}
+
+/// The program the Auto choice opens, if any.
+pub fn detect_auto() -> Option<PathBuf> {
+    find_prusa()
+}
+
+/// The slicers installed on this machine, by name, for the setup wizard.
+pub fn detect() -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    if let Some(p) = find_prusa() {
+        found.push(("PrusaSlicer".to_string(), p));
+    }
+    for (name, p) in [
+        ("Bambu Studio", find(&["Bambu Studio/bambu-studio.exe"], &["BambuStudio.app"], &["bambu-studio"])),
+        ("OrcaSlicer", find(&["OrcaSlicer/orca-slicer.exe"], &["OrcaSlicer.app"], &["orca-slicer"])),
+        ("UltiMaker Cura", find_cura()),
+    ] {
+        if let Some(p) = p {
+            found.push((name.to_string(), p));
+        }
+    }
+    found
+}
+
+/// Look for a program in Program Files (Windows), /Applications (macOS) or PATH (Linux).
+#[allow(unused_variables)]
+fn find(windows: &[&str], mac: &[&str], linux: &[&str]) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["ProgramFiles", "ProgramW6432"] {
+            if let Ok(pf) = std::env::var(var) {
+                candidates.extend(windows.iter().map(|w| Path::new(&pf).join(w)));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.extend(mac.iter().map(|m| Path::new("/Applications").join(m)));
+        if let Some(home) = dirs::home_dir() {
+            candidates.extend(mac.iter().map(|m| home.join("Applications").join(m)));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
+                candidates.extend(linux.iter().map(|l| dir.join(l)));
+            }
+        }
+    }
+    candidates.into_iter().find(|p| if cfg!(target_os = "macos") { p.exists() } else { p.is_file() })
+}
+
+/// Cura installs into a folder named for its version ("UltiMaker Cura 5.8.1"); take the newest.
+#[cfg(target_os = "windows")]
+fn find_cura() -> Option<PathBuf> {
+    let mut best: Option<(String, PathBuf)> = None;
+    for var in ["ProgramFiles", "ProgramW6432"] {
+        let Ok(pf) = std::env::var(var) else { continue };
+        let Ok(rd) = std::fs::read_dir(&pf) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("UltiMaker Cura") {
+                continue;
+            }
+            let exe = e.path().join("UltiMaker-Cura.exe");
+            if exe.is_file() && best.as_ref().is_none_or(|(n, _)| version_key(&name) > version_key(n)) {
+                best = Some((name, exe));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn find_cura() -> Option<PathBuf> {
+    find(&[], &["UltiMaker Cura.app"], &["cura", "UltiMaker-Cura"])
+}
+
+/// "UltiMaker Cura 5.10.0" sorts after "UltiMaker Cura 5.9.2".
+#[cfg_attr(not(windows), allow(dead_code))]
+fn version_key(name: &str) -> Vec<u32> {
+    name.rsplit(' ').next().unwrap_or("").split('.').map(|p| p.parse().unwrap_or(0)).collect()
 }
 
 /// Start the program on `model`. `Ok(None)` means the caller should hand the file to the OS.
 pub fn open(choice: &Slicer, model: &Path) -> Result<Option<String>, String> {
-    let Opener::Program(exe) = resolve(choice) else { return Ok(None) };
+    let Opener::Program(exe) = resolve(choice) else {
+        return Ok(None);
+    };
     #[cfg(target_os = "macos")]
     let result = if exe.extension().is_some_and(|e| e == "app") {
         Command::new("open").arg("-a").arg(&exe).arg(model).spawn()
@@ -106,4 +198,23 @@ fn find_prusa() -> Option<PathBuf> {
     }
     // A macOS .app is a directory; everything else must be a file.
     candidates.into_iter().find(|p| if cfg!(target_os = "macos") { p.exists() } else { p.is_file() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_names_are_the_products() {
+        assert_eq!(program_name(Path::new("C:/x/prusa-slicer.exe")), "PrusaSlicer");
+        assert_eq!(program_name(Path::new("C:/x/bambu-studio.exe")), "Bambu Studio");
+        assert_eq!(program_name(Path::new("/Applications/OrcaSlicer.app")), "OrcaSlicer");
+        assert_eq!(program_name(Path::new("C:/x/UltiMaker-Cura.exe")), "UltiMaker Cura");
+        assert_eq!(program_name(Path::new("D:/tools/myslicer.exe")), "myslicer");
+    }
+
+    #[test]
+    fn newer_cura_folder_wins() {
+        assert!(version_key("UltiMaker Cura 5.10.0") > version_key("UltiMaker Cura 5.9.2"));
+    }
 }

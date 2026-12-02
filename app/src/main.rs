@@ -11,6 +11,7 @@ mod settings;
 mod slicer;
 mod theme;
 mod watch;
+mod wizard;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,7 +27,7 @@ use gpui::{
 };
 use input::{InputEvent, TextInput};
 use scan::Key;
-use settings::{Settings, Slicer, Sort};
+use settings::{Appearance, Level, Settings, Slicer, Sort};
 use smallvec::SmallVec;
 use theme::{Mode, Theme};
 
@@ -95,6 +96,7 @@ enum MenuAct {
     SetSlicer(Slicer),
     ClearCache,
     RevealCache,
+    Setup,
 }
 
 enum MenuItem {
@@ -131,6 +133,10 @@ struct Previews {
     cache_size: Option<u64>,
     last_open: Option<(PathBuf, Instant)>,
     window_title: String,
+    /// The setup wizard's page, while it is open.
+    wizard: Option<usize>,
+    /// Slicers found on this machine, listed in the wizard.
+    detected: Vec<(String, PathBuf)>,
 }
 
 impl Previews {
@@ -211,6 +217,8 @@ impl Previews {
             cache_size: None,
             last_open: None,
             window_title: String::new(),
+            wizard: None,
+            detected: Vec::new(),
         };
         // Trim once at start, so many short sessions cannot grow the cache past its cap.
         cx.background_executor()
@@ -222,13 +230,20 @@ impl Previews {
             .detach();
         this.navigate(folder, cx);
         this.screenshot_setup(cx);
+        // First launch: offer the setup wizard (not in screenshot runs, which ask for it).
+        if !this.settings.setup_done && std::env::var_os("PP_SHOT").is_none() {
+            this.open_wizard(0, cx);
+        }
         this
     }
 
     /// `PP_SHOT` puts the window in a known state for docs screenshots and manual checks:
-    /// `places`, `slicer`, `tile`, `sub`, `newest` or `filter=<text>`, comma-separated.
+    /// `places`, `slicer`, `settings`, `tile`, `sub`, `newest`, `filter=<text>` or
+    /// `wizard=<page 1-4>`, comma-separated.
     fn screenshot_setup(&mut self, cx: &mut Context<Self>) {
-        let Ok(spec) = std::env::var("PP_SHOT") else { return };
+        let Ok(spec) = std::env::var("PP_SHOT") else {
+            return;
+        };
         for part in spec.split(',') {
             match part.trim() {
                 "places" => self.menu = Some(Menu { kind: MenuKind::Places, at: point(px(330.), px(80.)) }),
@@ -237,7 +252,8 @@ impl Previews {
                 "tile" => {
                     let listing = scan::scan(&self.folder, self.settings.subfolders, self.settings.sort);
                     if let Some(m) = listing.models.first() {
-                        self.menu = Some(Menu { kind: MenuKind::Tile(m.key.path.clone()), at: point(px(200.), px(400.)) });
+                        self.menu =
+                            Some(Menu { kind: MenuKind::Tile(m.key.path.clone()), at: point(px(200.), px(400.)) });
                     }
                 }
                 "sub" => {
@@ -248,6 +264,10 @@ impl Previews {
                 "newest" => {
                     self.settings.sort = Sort::Newest;
                     self.reload(cx);
+                }
+                p if p.starts_with("wizard=") => {
+                    let page = p["wizard=".len()..].parse::<usize>().unwrap_or(1).max(1);
+                    self.open_wizard(page - 1, cx);
                 }
                 p => {
                     if let Some(q) = p.strip_prefix("filter=") {
@@ -377,12 +397,15 @@ impl Previews {
                     })
                     .ok()
                     .flatten();
-                let Some((generation, key, force)) = job else { break };
+                let Some((generation, key, force)) = job else {
+                    break;
+                };
                 let path = key.path.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        std::panic::catch_unwind(|| preview_file(&path, force)).unwrap_or_else(|_| Err("could not read".into()))
+                        std::panic::catch_unwind(|| preview_file(&path, force))
+                            .unwrap_or_else(|_| Err("could not read".into()))
                     })
                     .await;
                 if this.update(cx, |v, cx| v.finish(generation, &key, result, cx)).is_err() {
@@ -514,6 +537,7 @@ impl Previews {
             MenuAct::ChooseSlicer => self.choose_slicer(cx),
             MenuAct::SetSlicer(s) => self.set_slicer(s, cx),
             MenuAct::ClearCache => self.clear_cache(cx),
+            MenuAct::Setup => self.open_wizard(0, cx),
             MenuAct::RevealCache => {
                 if let Some(c) = cache() {
                     let _ = std::fs::create_dir_all(c.dir());
@@ -580,7 +604,8 @@ impl Previews {
                     (Some(_), None) => "Preview cache: measuring…".to_string(),
                     (Some(_), Some(n)) => format!("Preview cache: {}", human_size(n)),
                 };
-                let mut items = vec![MenuItem::Label(size), MenuItem::Separator];
+                let mut items = vec![act("Run setup again…".into(), MenuAct::Setup), MenuItem::Separator];
+                items.push(MenuItem::Label(size));
                 if cache().is_some() {
                     items.push(act("Clear cache".into(), MenuAct::ClearCache));
                     items.push(act("Show cache folder".into(), MenuAct::RevealCache));
@@ -686,9 +711,7 @@ fn human_size(n: u64) -> String {
 static CACHE: std::sync::OnceLock<Option<pp_cache::Cache>> = std::sync::OnceLock::new();
 
 fn cache() -> Option<&'static pp_cache::Cache> {
-    CACHE
-        .get_or_init(|| pp_cache::default_dir().map(|d| pp_cache::Cache::new(d, pp_cache::DEFAULT_CAP)))
-        .as_ref()
+    CACHE.get_or_init(|| pp_cache::default_dir().map(|d| pp_cache::Cache::new(d, pp_cache::DEFAULT_CAP))).as_ref()
 }
 
 /// The preview for one file, on a background thread: from the cache when this content
@@ -799,7 +822,13 @@ fn field(input: &Entity<TextInput>, t: &Theme) -> gpui::Div {
 impl Render for Previews {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let easy = self.settings.easy_read;
-        let t = Theme::new(Mode::from_appearance(window.appearance()), easy);
+        let mode = match self.settings.appearance {
+            Appearance::System => Mode::from_appearance(window.appearance()),
+            Appearance::Light => Mode::Light,
+            Appearance::Dark => Mode::Dark,
+        };
+        let t = Theme::new(mode, easy);
+        let level = self.settings.level;
 
         let name = self.folder.file_name().map(|n| n.to_string_lossy().into_owned());
         let title = format!("{APP_NAME} — {}", name.unwrap_or_else(|| self.folder.display().to_string()));
@@ -834,11 +863,14 @@ impl Render for Previews {
                     .child(APP_NAME),
             )
             .child(button("up", "Up", false, &t).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.go_up(cx))))
-            .child(button("places", "Places ▾", false, &t).on_click(cx.listener(|v, e: &ClickEvent, _, cx| {
-                v.open_menu(MenuKind::Places, e.position(), cx)
-            })))
+            .child(
+                button("places", "Places ▾", false, &t)
+                    .on_click(cx.listener(|v, e: &ClickEvent, _, cx| v.open_menu(MenuKind::Places, e.position(), cx))),
+            )
             .child(field(&self.address, &t).flex_1().font_family(t.font_ui))
-            .child(button("browse", "Browse…", false, &t).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.browse(cx))));
+            .child(
+                button("browse", "Browse…", false, &t).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.browse(cx))),
+            );
 
         let sort_label = match self.settings.sort {
             Sort::Name => "Sort: Name",
@@ -877,9 +909,11 @@ impl Render for Previews {
                     .text_ellipsis()
                     .on_click(cx.listener(|v, e: &ClickEvent, _, cx| v.open_menu(MenuKind::Slicer, e.position(), cx))),
             )
-            .child(button("settings", "Settings ▾", false, &t).on_click(cx.listener(|v, e: &ClickEvent, _, cx| {
-                v.open_menu(MenuKind::Settings, e.position(), cx)
-            })))
+            .child(
+                button("settings", "Settings ▾", false, &t).on_click(
+                    cx.listener(|v, e: &ClickEvent, _, cx| v.open_menu(MenuKind::Settings, e.position(), cx)),
+                ),
+            )
             .child(button("easy-read", "Easy Read", easy, &t).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
                 v.settings.easy_read = !v.settings.easy_read;
                 v.settings.save();
@@ -954,22 +988,22 @@ impl Render for Previews {
                 let well = div()
                     .size(px(well_w))
                     .rounded(px(t.radius))
-                    .bg(linear_gradient(180.0, linear_color_stop(t.well_top, 0.0), linear_color_stop(t.well_bottom, 1.0)))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(t.well_top, 0.0),
+                        linear_color_stop(t.well_bottom, 1.0),
+                    ))
                     .flex()
                     .items_center()
                     .justify_center()
                     .overflow_hidden();
                 let well = match &tile.image {
                     Some(image) => well.child(img(image.clone()).size(px(well_w)).object_fit(ObjectFit::Contain)),
-                    None => well.text_color(t.text_muted).child(if tile.failed { "No preview" } else { "Rendering…" }),
+                    None => {
+                        well.text_color(t.text_muted).child(if tile.failed { "No preview" } else { "Rendering…" })
+                    }
                 };
-                let meta = if tile.info.is_empty() {
-                    tile.date.to_string()
-                } else if tile.date.is_empty() {
-                    tile.info.to_string()
-                } else {
-                    format!("{} · {}", tile.date, tile.info)
-                };
+                let meta = tile_meta(level, tile);
                 let open_path = tile.key.path.clone();
                 let menu_path = tile.key.path.clone();
                 div()
@@ -996,15 +1030,17 @@ impl Render for Previews {
                             .whitespace_nowrap()
                             .child(tile.title.clone()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(t.text_size * 0.86))
-                            .text_color(t.text_muted)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(meta),
-                    )
+                    .when_some(meta, |d, meta| {
+                        d.child(
+                            div()
+                                .text_size(px(t.text_size * 0.86))
+                                .text_color(t.text_muted)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(meta),
+                        )
+                    })
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.open(open_path.clone(), false, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -1053,7 +1089,11 @@ impl Render for Previews {
                 1 => "1 folder · ".into(),
                 n => format!("{n} folders · "),
             };
-            format!("{folders}{models} · {done} rendered{engine} · click a model to open it")
+            let hints = match level {
+                Level::Advanced => "",
+                _ => " · click a model to open it, right-click for more · Backspace goes up",
+            };
+            format!("{folders}{models} · {done} rendered{engine}{hints}")
         } else {
             self.status.to_string()
         };
@@ -1062,7 +1102,11 @@ impl Render for Previews {
         let mut root = div()
             .key_context("Previews")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|v, _: &GoUp, _, cx| v.go_up(cx)))
+            .on_action(cx.listener(|v, _: &GoUp, _, cx| {
+                if v.wizard.is_none() {
+                    v.go_up(cx)
+                }
+            }))
             .on_action(cx.listener(|v, _: &Refresh, _, cx| v.reload(cx)))
             .on_action(cx.listener(|v, _: &FocusFilter, window, cx| {
                 let h = v.filter.read(cx).focus_handle(cx);
@@ -1073,8 +1117,12 @@ impl Render for Previews {
                 window.focus(&h);
             }))
             .on_action(cx.listener(|v, _: &CloseMenu, _, cx| {
-                v.menu = None;
-                cx.notify();
+                if v.menu.is_some() {
+                    v.menu = None;
+                    cx.notify();
+                } else if v.wizard.is_some() {
+                    v.close_wizard(true, cx);
+                }
             }))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
                 if let Some(p) = paths.paths().first() {
@@ -1109,6 +1157,9 @@ impl Render for Previews {
                     .child(status),
             );
 
+        if let Some(page) = self.wizard {
+            root = root.child(self.render_wizard(page, &t, cx));
+        }
         if let Some(menu) = &self.menu {
             // A see-through layer catches the click that closes the menu.
             root = root.child(
@@ -1117,14 +1168,20 @@ impl Render for Previews {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                        v.menu = None;
-                        cx.notify();
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                        v.menu = None;
-                        cx.notify();
-                    })),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            v.menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            v.menu = None;
+                            cx.notify();
+                        }),
+                    ),
             );
             let items = self.menu_items(&menu.kind).into_iter().enumerate().map(|(i, item)| match item {
                 MenuItem::Label(s) => div().px_3().py_1().text_color(t.text_muted).child(s).into_any_element(),
@@ -1164,6 +1221,24 @@ impl Render for Previews {
             );
         }
         root
+    }
+}
+
+/// The line under a tile's name, by option set: none for Beginner, the size for
+/// Intermediate, everything for Advanced. Why a file has no preview always shows.
+fn tile_meta(level: Level, tile: &Tile) -> Option<String> {
+    if tile.failed {
+        return (!tile.info.is_empty()).then(|| tile.info.to_string());
+    }
+    match level {
+        Level::Beginner => None,
+        Level::Intermediate => tile.info.split(" · ").next().filter(|s| !s.is_empty()).map(str::to_string),
+        Level::Advanced => Some(match (tile.date.is_empty(), tile.info.is_empty()) {
+            (_, true) => tile.date.to_string(),
+            (true, false) => tile.info.to_string(),
+            (false, false) => format!("{} · {}", tile.date, tile.info),
+        })
+        .filter(|s| !s.is_empty()),
     }
 }
 

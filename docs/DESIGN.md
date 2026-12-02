@@ -31,6 +31,7 @@ This file is the single source of truth for where P'lisp Model Previews is going
 | 2026-12-02 | v0.2 **shares** v0.1's `settings.txt` (same path, same keys, both ways) instead of migrating it once, so both versions can run side by side. Keys one version does not know are kept on save. `PP_SETTINGS` points test runs at another file. |
 | 2026-12-02 | Folder operations are ported to GPUI (section 5). A missing folder in the address bar shows a message in the status bar instead of v0.1's beep. |
 | 2026-12-02 | **Send to printer** covers OctoPrint and Mainsail (Moonraker): headless slice with the installed slicer, upload, and an optional start that always asks "Is the bed clear?" (6.9). |
+| 2026-12-02 | The **setup wizard** is built: it opens on first launch and from Settings ▸ Run setup again. Every choice applies at once, so the window behind it is the live preview. A first launch starts in the Intermediate set, so "Skip, use defaults" changes nothing; run again later, the skip link reads "Close". Appearance can pin Light or Dark. |
 | 2026-12-02 | Load and render work is cached by **content hash** (`pp-cache`), with a **Clear cache** button in the Settings menu. |
 | 2026-12-01 | Cargo builds put `target/` on another drive through `CARGO_TARGET_DIR` set in the environment, never in the repo config, because CI has no such drive. |
 
@@ -68,7 +69,7 @@ The render work runs on a thread pool sized to half the cores. Visible tiles go 
 - Folder watcher. Preview cache. Settings persist (read v0.1's `settings.txt` once to migrate).
 - Test modes kept as CLI flags: `--render`, `--shot`, `--icon`.
 
-State on 2026-12-02: everything above is in v0.2 except the test-mode flags. The preview cache has a **Settings** menu with its size, **Clear cache** and **Show cache folder**. `PP_SHOT` (`places`, `slicer`, `settings`, `tile`, `sub`, `newest`, `filter=<text>`) opens the window in a known state for screenshots. Previews render in display order; visible-first ordering is still to do.
+State on 2026-12-02: everything above is in v0.2 except the test-mode flags. The preview cache has a **Settings** menu with its size, **Clear cache** and **Show cache folder**. `PP_SHOT` (`places`, `slicer`, `settings`, `tile`, `sub`, `newest`, `filter=<text>`, `wizard=<1-4>`) opens the window in a known state for screenshots. Previews render in display order; visible-first ordering is still to do.
 
 ## 6. Deferred features (v0.2)
 
@@ -185,6 +186,8 @@ Previews stay orange, so models read the same in both themes. Rendered previews 
 | Keyboard hints in the status bar | on | on | off |
 
 The default when the wizard is skipped is **Intermediate**.
+
+Built 2026-12-02 (`app/src/wizard.rs`, screenshot `docs/screenshot-v0.2-wizard.png`). The sets drive what exists today: tile details, subfolders, sort and keyboard hints. Subfolders are always flat for now (grouped comes with the virtualised grid). The rows for print time, fit, health and the overhang view join each set when those features land. The **Your printers** part of page 1 comes with send to printer (6.9). Settings keys: `level` (`beginner`, `intermediate`, `advanced`), `appearance` (`system`, `light`, `dark`), `setup` (1 once the wizard was closed).
 
 **Layout.**
 

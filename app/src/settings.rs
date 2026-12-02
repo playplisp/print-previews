@@ -13,6 +13,42 @@ pub enum Sort {
     Newest,
 }
 
+/// The option set picked in the setup wizard (docs/DESIGN.md §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Beginner,
+    Intermediate,
+    Advanced,
+}
+
+impl Level {
+    pub const ALL: [Level; 3] = [Level::Beginner, Level::Intermediate, Level::Advanced];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Beginner => "Beginner",
+            Level::Intermediate => "Intermediate",
+            Level::Advanced => "Advanced",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Level::Beginner => "beginner",
+            Level::Intermediate => "intermediate",
+            Level::Advanced => "advanced",
+        }
+    }
+}
+
+/// Light or dark: follow the OS, or pin one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+
 /// Which program opens a model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Slicer {
@@ -32,6 +68,12 @@ pub struct Settings {
     pub slicer: Slicer,
     pub recent: Vec<PathBuf>,
     pub easy_read: bool,
+    pub level: Level,
+    pub appearance: Appearance,
+    /// The setup wizard was finished or skipped.
+    pub setup_done: bool,
+    /// There was no settings file: a first launch on this machine.
+    pub fresh: bool,
     /// Every key read from the file, so unknown ones survive a save.
     other: BTreeMap<String, String>,
     /// The file exists but could not be read: never overwrite it.
@@ -47,6 +89,10 @@ impl Default for Settings {
             slicer: Slicer::Auto,
             recent: Vec::new(),
             easy_read: false,
+            level: Level::Intermediate,
+            appearance: Appearance::System,
+            setup_done: false,
+            fresh: false,
             other: BTreeMap::new(),
             read_only: false,
         }
@@ -64,12 +110,19 @@ pub fn path() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        let Some(p) = path() else { return Settings::default() };
+        let Some(p) = path() else {
+            return Settings::default();
+        };
         match std::fs::read(&p) {
             // Lossy: a file another tool saved in a legacy code page still loads, and its
             // other keys still survive.
             Ok(bytes) => Self::parse(&String::from_utf8_lossy(&bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A first launch starts in the default set, so skipping the wizard changes nothing.
+                let mut s = Settings { fresh: true, ..Settings::default() };
+                s.apply_level(Level::Intermediate);
+                s
+            }
             Err(_) => Settings { read_only: true, ..Settings::default() },
         }
     }
@@ -79,7 +132,9 @@ impl Settings {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for line in text.lines() {
             let line = line.trim_end_matches('\r');
-            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             if k.is_empty() {
                 continue;
             }
@@ -96,6 +151,21 @@ impl Settings {
                 }
                 "recent" => s.recent = v.split('|').filter(|x| !x.is_empty()).map(PathBuf::from).collect(),
                 "easy_read" => s.easy_read = v == "1",
+                "level" => {
+                    s.level = match v {
+                        "beginner" => Level::Beginner,
+                        "advanced" => Level::Advanced,
+                        _ => Level::Intermediate,
+                    }
+                }
+                "appearance" => {
+                    s.appearance = match v {
+                        "light" => Appearance::Light,
+                        "dark" => Appearance::Dark,
+                        _ => Appearance::System,
+                    }
+                }
+                "setup" => s.setup_done = v == "1",
                 _ => {
                     s.other.insert(k.to_string(), v.to_string());
                 }
@@ -120,6 +190,16 @@ impl Settings {
             format!("slicer={slicer}"),
             format!("recent={}", recent.join("|")),
             format!("easy_read={}", flag(self.easy_read)),
+            format!("level={}", self.level.key()),
+            format!(
+                "appearance={}",
+                match self.appearance {
+                    Appearance::System => "system",
+                    Appearance::Light => "light",
+                    Appearance::Dark => "dark",
+                }
+            ),
+            format!("setup={}", flag(self.setup_done)),
         ];
         out.extend(self.other.iter().map(|(k, v)| format!("{k}={v}")));
         out.join("\n") + "\n"
@@ -135,6 +215,16 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(p, self.to_text());
+    }
+
+    /// Pick an option set: its level, and the folder defaults it comes with. They can
+    /// still be changed one by one afterwards.
+    pub fn apply_level(&mut self, level: Level) {
+        self.level = level;
+        (self.subfolders, self.sort) = match level {
+            Level::Beginner => (false, Sort::Name),
+            Level::Intermediate | Level::Advanced => (true, Sort::Newest),
+        };
     }
 
     /// Put `folder` first in the recent list, without duplicates (case-insensitive on
@@ -160,7 +250,9 @@ mod tests {
 
     #[test]
     fn reads_v01_file_and_keeps_unknown_keys() {
-        let s = Settings::parse("folder=C:\\prints\r\nsize=320\r\nsort=1\r\nsub=1\r\nslicer=shell\r\nrecent=C:\\a|C:\\b|\r\n");
+        let s = Settings::parse(
+            "folder=C:\\prints\r\nsize=320\r\nsort=1\r\nsub=1\r\nslicer=shell\r\nrecent=C:\\a|C:\\b|\r\n",
+        );
         assert_eq!(s.folder, Some(PathBuf::from("C:\\prints")));
         assert_eq!(s.sort, Sort::Newest);
         assert!(s.subfolders);
@@ -189,6 +281,28 @@ mod tests {
         assert_eq!(s.slicer, Slicer::Program(PathBuf::from("D:\\Tools\\orca.exe")));
         assert_eq!(Settings::parse("slicer=\n").slicer, Slicer::Auto);
         assert_eq!(Settings::parse(&Settings::default().to_text()).slicer, Slicer::Auto);
+    }
+
+    #[test]
+    fn wizard_keys_round_trip_and_default_to_intermediate() {
+        let s = Settings::parse("folder=C:\\x\n");
+        assert_eq!(s.level, Level::Intermediate);
+        assert_eq!(s.appearance, Appearance::System);
+        assert!(!s.setup_done, "a v0.1 file has not seen the wizard");
+        let mut s = s;
+        s.apply_level(Level::Beginner);
+        s.appearance = Appearance::Dark;
+        s.setup_done = true;
+        let again = Settings::parse(&s.to_text());
+        assert_eq!(again.level, Level::Beginner);
+        assert_eq!(again.appearance, Appearance::Dark);
+        assert!(again.setup_done);
+        assert!(!again.subfolders);
+        assert_eq!(again.sort, Sort::Name);
+        let mut a = Settings::default();
+        a.apply_level(Level::Advanced);
+        assert!(a.subfolders);
+        assert_eq!(a.sort, Sort::Newest);
     }
 
     #[test]
