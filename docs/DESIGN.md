@@ -28,6 +28,7 @@ This file is the single source of truth for where P'lisp Model Previews is going
 | 2026-12-01 | v0.2 has a skippable **setup wizard** (slicer, appearance, defaults) with **Beginner / Intermediate / Advanced** option sets. Skipping gives Intermediate. |
 | 2026-12-02 | Previews are drawn on the **GPU** (`pp-gpu`, wgpu), so the spin preview is fast. The CPU renderer stays as the test reference and the fallback. |
 | 2026-12-02 | The grid **sizes itself** like playplisp.com's apps list (YouTube-style rich grid: min 250 px, max 3 columns). The **size slider is removed**, and so are Ctrl/Cmd+plus and minus. |
+| 2026-12-02 | Max 3 columns was too few on an ultrawide screen: the grid now goes up to **6 columns**, and the grid and toolbar are **capped at 2560 px and centred**. |
 | 2026-12-02 | v0.2 **shares** v0.1's `settings.txt` (same path, same keys, both ways) instead of migrating it once, so both versions can run side by side. Keys one version does not know are kept on save. `PP_SETTINGS` points test runs at another file. |
 | 2026-12-02 | Folder operations are ported to GPUI (section 5). A missing folder in the address bar shows a message in the status bar instead of v0.1's beep. |
 | 2026-12-02 | **Send to printer** covers OctoPrint and Mainsail (Moonraker): headless slice with the installed slicer, upload, and an optional start that always asks "Is the bed clear?" (6.9). |
@@ -194,7 +195,7 @@ Built 2026-12-02 (`app/src/wizard.rs`, screenshot `docs/screenshot-v0.2-wizard.p
 **Layout.**
 
 - A slim title-bar toolbar: back/up, a breadcrumb path (click a crumb to jump, click empty space to type a path), search, sort and a slicer menu. No size slider.
-- **The grid sizes itself**, the same way as the apps list on playplisp.com (`web/public/css/app-grid.css`, `.grid-rich`, modelled on YouTube's home-page grid): tiles are at least 250 px wide, the gap is 20 px, there are never more than 3 columns, and the columns stretch to fill the row. So 1 column below 520 px of content, 2 from 520 px, 3 from 790 px. Code: `app/src/grid.rs`.
+- **The grid sizes itself**, the same way as the apps list on playplisp.com (`web/public/css/app-grid.css`, `.grid-rich`, modelled on YouTube's home-page grid): tiles are at least 250 px wide, the gap is 20 px, there are never more than 6 columns, and the columns stretch to fill the row. So 1 column below 520 px of content, then one more every 270 px: 2 from 520 px, 3 from 790, 4 from 1060, 5 from 1330, 6 from 1600. The grid content and the toolbar rows are never wider than 2560 px and sit centred, so a full-screen ultrawide window keeps six tiles of about 410 px with empty space at the sides. `PP_WINDOW=<w>x<h>` opens the window at a set size for layout checks. Code: `app/src/grid.rs`.
 - A left sidebar that can be hidden: Recent, Favourites (pin any folder), Downloads, Desktop, Documents.
 - A virtualised grid (GPUI `uniform_list` by rows) so 10,000 tiles scroll smoothly. Keep decoded images only for tiles near the view, at tile size, and read the rest from the disk cache. (The tracer holds every 640 px image in memory, about 1.6 MB per model.)
 - A tile shows the preview, the name, and one line with date, size, print time and fit badge.

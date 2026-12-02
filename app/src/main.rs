@@ -1083,8 +1083,10 @@ impl Render for Previews {
             .border_b_1()
             .border_color(t.line)
             .bg(t.surface)
-            .child(row1)
-            .child(row2);
+            // The rows line up with the grid content, which is capped and centred.
+            .items_center()
+            .child(row1.w_full().max_w(px(grid::MAX_CONTENT)))
+            .child(row2.w_full().max_w(px(grid::MAX_CONTENT)));
 
         // ---- grid. Content width: the window less the grid's padding (16 px each side) and a scrollbar.
         let (_, tile_w) = grid::layout(f32::from(window.viewport_size().width) - 32.0 - 12.0);
@@ -1217,7 +1219,7 @@ impl Render for Previews {
             .collect();
 
         let empty = folder_tiles.is_empty() && model_tiles.is_empty();
-        let mut content = div().flex().flex_col().gap(px(grid::GAP));
+        let mut content = div().flex().flex_col().gap(px(grid::GAP)).w_full().max_w(px(grid::MAX_CONTENT));
         if !folder_tiles.is_empty() {
             content = content.child(div().flex().flex_row().flex_wrap().gap(px(grid::GAP)).children(folder_tiles));
         }
@@ -1240,7 +1242,8 @@ impl Render for Previews {
             .track_scroll(&self.scroll)
             .p_4()
             .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, window, _| window.focus(&v.focus)))
-            .child(content);
+            // Centred horizontally only: a column flex here would clip the top of a tall grid.
+            .child(div().flex().flex_row().justify_center().child(content));
 
         let status = if self.status.is_empty() {
             let engine = match GPU.get() {
@@ -1451,7 +1454,15 @@ fn main() {
             KeyBinding::new("secondary-l", FocusAddress, c),
             KeyBinding::new("escape", CloseMenu, c),
         ]);
-        let bounds = Bounds::centered(None, size(px(1320.), px(880.)), cx);
+        // `PP_WINDOW=3440x1440` opens at another size, for layout checks (an ultrawide, say).
+        let (w, h) = std::env::var("PP_WINDOW")
+            .ok()
+            .and_then(|s| {
+                let (w, h) = s.split_once('x')?;
+                Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
+            })
+            .unwrap_or((1320., 880.));
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
         let window = cx
             .open_window(
                 WindowOptions {
