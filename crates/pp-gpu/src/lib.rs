@@ -220,7 +220,11 @@ impl GpuRenderer {
     pub fn prepare_spin(&self, m: &Mesh, palette: &[[u8; 3]]) -> Option<Spin> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let (lo, hi) = m.bounds()?;
-            let (vbuf, count) = self.upload(m, palette)?;
+            // Under the lock, like a still render, so two uploads never sit in memory at once.
+            let (vbuf, count) = {
+                let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.upload(m, palette)?
+            };
             let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
             // A fit that holds at every yaw, so the model does not zoom as it turns: the
             // smallest upright cylinder around the centre (radius in plan, half height).
@@ -336,7 +340,8 @@ impl GpuRenderer {
 
         // Rows must be a multiple of 256 bytes, so sizes are multiples of 64 px.
         let row = size * 4;
-        if !row.is_multiple_of(256) {
+        #[allow(clippy::manual_is_multiple_of)] // is_multiple_of needs Rust 1.90; MSRV is 1.88
+        if row % 256 != 0 {
             return None;
         }
         let readback = d.create_buffer(&wgpu::BufferDescriptor {

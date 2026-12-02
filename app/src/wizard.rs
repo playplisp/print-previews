@@ -34,6 +34,7 @@ fn level_lines(level: Level) -> [&'static str; 3] {
 impl Previews {
     pub(crate) fn open_wizard(&mut self, page: usize, cx: &mut Context<Self>) {
         self.menu = None;
+        self.stop_spin(cx);
         self.detected = slicer::detect();
         self.wizard = Some(page.min(PAGES - 1));
         cx.notify();

@@ -140,6 +140,8 @@ struct Previews {
     /// The tile turning under the pointer (docs/DESIGN.md §6.6).
     spin: Option<SpinState>,
     spin_seq: u64,
+    /// `PP_SHOT=spin`: turn the first tile once its still preview is ready.
+    spin_when_ready: bool,
 }
 
 struct SpinState {
@@ -235,6 +237,7 @@ impl Previews {
             detected: Vec::new(),
             spin: None,
             spin_seq: 0,
+            spin_when_ready: false,
         };
         // Trim once at start, so many short sessions cannot grow the cache past its cap.
         cx.background_executor()
@@ -281,13 +284,8 @@ impl Previews {
                     self.settings.sort = Sort::Newest;
                     self.reload(cx);
                 }
-                "spin" => {
-                    // The first tile turns as if hovered; the scan has not run yet, so list now.
-                    let listing = scan::scan(&self.folder, self.settings.subfolders, self.settings.sort);
-                    if let Some(m) = listing.models.into_iter().next() {
-                        self.start_spin(m.key, cx);
-                    }
-                }
+                // The first tile turns as if hovered, once its still preview is ready.
+                "spin" => self.spin_when_ready = true,
                 p if p.starts_with("wizard=") => {
                     let page = p["wizard=".len()..].parse::<usize>().unwrap_or(1).max(1);
                     self.open_wizard(page - 1, cx);
@@ -305,6 +303,7 @@ impl Previews {
     // ---- navigation
 
     fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.stop_spin(cx);
         let path = normalize(&std::path::absolute(&path).unwrap_or(path));
         if path.as_os_str().is_empty() || !path.is_dir() {
             self.notice(format!("There is no folder at {}", path.display()), cx);
@@ -413,6 +412,10 @@ impl Previews {
         if self.spin.as_ref().is_some_and(|s| s.key == key) {
             return;
         }
+        // Only a tile with a still preview: a file that failed to load fails again.
+        if !self.tiles.iter().any(|t| t.key == key && t.image.is_some()) {
+            return;
+        }
         self.stop_spin(cx);
         self.spin_seq += 1;
         let seq = self.spin_seq;
@@ -422,11 +425,19 @@ impl Previews {
             let prepared = cx
                 .background_executor()
                 .spawn(async move {
-                    let mesh = load_mesh(&path)?;
-                    gpu()?.prepare_spin(&mesh, &pp_render::PALETTE)
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mesh = load_mesh(&path)?;
+                        gpu()?.prepare_spin(&mesh, &pp_render::PALETTE)
+                    }))
+                    .ok()
+                    .flatten()
                 })
                 .await;
             let Some(prepared) = prepared else { return };
+            // Hover may have ended while the mesh loaded.
+            if !this.update(cx, |v, cx| v.spin_wanted(seq, cx)).unwrap_or(false) {
+                return;
+            }
             let prepared = Arc::new(prepared);
             let mut yaw = pp_render::View::default().yaw;
             loop {
@@ -442,17 +453,23 @@ impl Previews {
                     })
                     .await;
                 let Some(frame) = frame else { break };
-                let alive = this.update(cx, |v, cx| match &mut v.spin {
-                    Some(s) if s.seq == seq => {
-                        if let Some(old) = s.frame.replace(frame) {
-                            cx.drop_image(old, None);
-                        }
-                        cx.notify();
-                        true
+                let alive = this.update(cx, |v, cx| {
+                    let ours = v.spin.as_ref().is_some_and(|s| s.seq == seq);
+                    if ours && !v.spin_wanted(seq, cx) {
+                        v.stop_spin(cx); // only our own spin, never a newer one
                     }
-                    _ => {
-                        cx.drop_image(frame, None);
-                        false
+                    match &mut v.spin {
+                        Some(s) if s.seq == seq => {
+                            if let Some(old) = s.frame.replace(frame) {
+                                cx.drop_image(old, None);
+                            }
+                            cx.notify();
+                            true
+                        }
+                        _ => {
+                            cx.drop_image(frame, None);
+                            false
+                        }
                     }
                 });
                 if !alive.unwrap_or(false) {
@@ -462,6 +479,17 @@ impl Previews {
             }
         })
         .detach();
+    }
+
+    /// The spin `seq` should keep going: it is current, its tile is still listed and
+    /// shown by the filter, and nothing has turned motion off.
+    fn spin_wanted(&self, seq: u64, cx: &App) -> bool {
+        let Some(s) = &self.spin else { return false };
+        if s.seq != seq || self.settings.easy_read || self.wizard.is_some() {
+            return false;
+        }
+        let query = self.filter.read(cx).text();
+        self.tiles.iter().any(|t| t.key == s.key && scan::matches(&t.title, query))
     }
 
     fn stop_spin(&mut self, cx: &mut Context<Self>) {
@@ -526,6 +554,10 @@ impl Previews {
                 Ok((image, info)) => {
                     tile.image = Some(image);
                     tile.info = info.into();
+                    if self.spin_when_ready && self.tiles.first().is_some_and(|t| &t.key == key) {
+                        self.spin_when_ready = false;
+                        self.start_spin(key.clone(), cx);
+                    }
                 }
                 Err(e) => {
                     tile.failed = true;
@@ -848,6 +880,14 @@ fn preview_file(path: &Path, force: bool) -> Result<(Arc<RenderImage>, String), 
 const PREVIEW_VERSION: u32 = (pp_render::VERSION << 16) | pp_mesh::VERSION;
 
 /// The mesh for one file, from the cache when this content was loaded before.
+/// A stable element id for a tile: a hash of its path.
+fn key_id(key: &Key) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.path.hash(&mut h);
+    h.finish() as usize
+}
+
 fn load_mesh(path: &Path) -> Option<pp_mesh::Mesh> {
     if let Some(c) = cache() {
         let (key, bytes) = c.key_for(path).ok()?;
@@ -1092,9 +1132,8 @@ impl Render for Previews {
         let model_tiles: Vec<_> = self
             .tiles
             .iter()
-            .enumerate()
-            .filter(|(_, tile)| scan::matches(&tile.title, &query))
-            .map(|(i, tile)| {
+            .filter(|tile| scan::matches(&tile.title, &query))
+            .map(|tile| {
                 shown += 1;
                 let well = div()
                     .size(px(well_w))
@@ -1119,7 +1158,8 @@ impl Render for Previews {
                 let open_path = tile.key.path.clone();
                 let menu_path = tile.key.path.clone();
                 div()
-                    .id(("tile", i))
+                    // Keyed by the file, so hover state follows it when tiles shift.
+                    .id(("tile", key_id(&tile.key)))
                     .on_hover({
                         let key = tile.key.clone();
                         cx.listener(move |v, hovered: &bool, _, cx| {

@@ -103,7 +103,7 @@ Sort by name, date, size, triangle count, print time, or fit. Filter by format, 
 
 On hover, the model turns, drawn live by `pp-gpu` (a few ms per frame). Keep the mesh's vertex buffer on the GPU while it spins, so each frame only changes the view. Without a GPU, pre-render about 24 frames at 256 px with `pp-render` instead.
 
-Built 2026-12-02 (`screenshot-v0.2-spin.png`): `GpuRenderer::prepare_spin` uploads the mesh once (from the mesh cache when it is there), and `spin_frame` draws one 384 px frame per 33 ms, 3° a frame (about 9 s a turn). The fit is the upright cylinder around the model, so it does not zoom as it turns. The pointer leaving the tile stops it, and each old frame is freed from GPUI's sprite atlas. No spin while Easy Read is on (reduced motion) or while the wizard is open. **Not yet:** the CPU fallback frames; without a GPU the tile stays still. `PP_SHOT=spin` turns the first tile.
+Built 2026-12-02 (`screenshot-v0.2-spin.png`): `GpuRenderer::prepare_spin` uploads the mesh once (from the mesh cache when it is there), and `spin_frame` draws one 384 px frame per 33 ms, 3° a frame (about 9 s a turn). The fit is the upright cylinder around the model, so it does not zoom as it turns. The pointer leaving the tile stops it, and so do a folder change, a filter that hides it, the file changing, Easy Read and the wizard. Each old frame is freed from GPUI's sprite atlas. No spin while Easy Read is on (reduced motion) or while the wizard is open. **Not yet:** the CPU fallback frames; without a GPU the tile stays still. `PP_SHOT=spin` turns the first tile.
 
 ### 6.7 Version grouping
 
